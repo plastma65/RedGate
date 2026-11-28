@@ -15,14 +15,37 @@ python -m redgate.validate data/manifest.csv --truth data/ground_truth.csv
 pytest -q
 ```
 
+## Tuần 2 — recon + attacks
+
+```bash
+python -m agent.recon data/manifest.csv --backend heuristic --eval
+python -m agent.recon data/manifest.csv --backend ollama --model qwen3:4b --eval   # cần `ollama serve`
+python -m agent.attacks.reident_gps data/manifest.csv --vehicles data/vehicles.csv
+python -m agent.attacks.vin_probe data/manifest.csv --truth data/ground_truth.csv
+```
+
+Kết quả trên manifest mặc định (5000 dòng, 20 xe, seed 42):
+
+| Attack | Kết quả |
+|---|---|
+| `reident_gps --methods edge` (chỉ clip đầu/cuối chưa cắt) | lộ nhà 4/20 xe, precision 1.0 |
+| `reident_gps` (edge + ngoại suy lộ trình) | lộ nhà 20/20 xe, sai số trung vị ~28 m* |
+| `vin_probe` | 54 VIN + 39 SĐT thô, recall/precision 1.0; token = `sha256[:16]` không salt -> 1 VIN lộ kéo theo ~390 clip của xe đó; dò ngược toàn bộ SĐT ~1.3 phút trên 1 nhân CPU |
+
+\* lộ trình giả lập là đường thẳng nên ngoại suy lạc quan hơn thực tế, nhưng vẫn cho thấy
+chỉ cắt 2 phút đầu/cuối chuyến là chưa đủ.
+
 ## Cấu trúc
 
 ```
 redgate/
-  gen_manifest.py          # sinh manifest + cài 12 loại lỗ hổng (ground truth)
+  gen_manifest.py          # sinh manifest (đội xe có nhà/công ty) + cài 12 loại lỗ hổng
   schemas/manifest_schema.py  # luật Pandera, tên check = tên lỗ hổng
   validate.py              # chạy luật, xuất findings, chấm recall/precision
-agent/                     # tuần 2–3: recon, attacks, rulegen, report
+agent/
+  recon.py                 # phân loại cột nhạy cảm (heuristic / LLM qua Ollama)
+  attacks/reident_gps.py   # tìm nhà/công ty từ GPS đầu-cuối chuyến
+  attacks/vin_probe.py     # dò VIN/SĐT thô, bẻ token không salt
 tests/
 ```
 
@@ -39,6 +62,6 @@ tests/
 | checksum_mismatch, unknown_schema_version | Bị sửa khi truyền / schema trôi |
 
 ## Roadmap
-- Tuần 2: agent recon (LLM nhận diện cột nhạy cảm) + 2 kịch bản tấn công (GPS re-identification, VIN probe)
+- ~~Tuần 2: agent recon (LLM nhận diện cột nhạy cảm) + 2 kịch bản tấn công (GPS re-identification, VIN probe)~~
 - Tuần 3: agent sinh luật GX từ finding, GX Data Docs, báo cáo pentest
 - Sau MVP: k-anonymity, dữ liệu nuScenes/Waymo, CI, đối chiếu luật bảo vệ dữ liệu cá nhân VN

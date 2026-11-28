@@ -55,6 +55,8 @@ def main() -> None:
     ap.add_argument("--truth", type=Path)
     ap.add_argument("--out", type=Path, default=Path("reports/findings.csv"))
     args = ap.parse_args()
+    # Windows: console/pipe mặc định cp1252, crash khi in tiếng Việt
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
     found = run(args.manifest)
     args.out.parent.mkdir(parents=True, exist_ok=True)
