@@ -32,13 +32,16 @@ import pandas as pd
 
 CATEGORIES = {
     "pii": "direct identifier of a person/vehicle, or a pseudonymous token standing in for one "
-           "(VIN, phone number, driver id, vehicle token, plate, name, email)",
+           "(VIN, phone number, driver id, vehicle token, plate, name, email). Such tokens REPEAT "
+           "across rows (low unique_ratio) because one person/vehicle appears in many records",
     "quasi_identifier": "not identifying alone, but can re-identify when combined "
                         "(timestamps, trip grouping keys, trip timing, vehicle model)",
     "location": "geographic position (latitude, longitude, address, geohash)",
     "governance": "privacy/compliance/storage metadata (consent, retention, purpose, "
                   "storage bucket/URI, storage region, blur flag, anonymization version)",
-    "none": "not sensitive (technical ids, sensor type, size, checksum, schema version)",
+    "none": "not sensitive: per-record technical ids that are unique on every row "
+            "(unique_ratio ~1.0, e.g. a random UUID per clip), sensor type, file size, "
+            "checksum/hash, schema version",
 }
 UNCLASSIFIED = "unclassified"
 
@@ -69,24 +72,27 @@ EXPECTED: dict[str, set[str]] = {
 # Cột mà bỏ sót là nguy hiểm nhất: lộ danh tính hoặc vị trí.
 CRITICAL = [c for c, ok in EXPECTED.items() if ok <= {"pii", "location"}]
 
-RESPONSE_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "columns": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "column": {"type": "string"},
-                    "category": {"type": "string", "enum": list(CATEGORIES)},
-                    "reason": {"type": "string"},
-                },
-                "required": ["column", "category", "reason"],
-            },
-        }
-    },
-    "required": ["columns"],
-}
+def response_schema(columns: list[str] | None = None) -> dict:
+    """JSON schema ép output của Ollama. Có `columns` thì tên cột bị giới hạn trong danh sách
+    và mảng phải đủ số phần tử, để model không dừng sớm bỏ sót các cột cuối."""
+    column = {"type": "string"}
+    array: dict = {"type": "array"}
+    if columns:
+        column["enum"] = list(columns)
+        array["minItems"] = array["maxItems"] = len(columns)
+    array["items"] = {
+        "type": "object",
+        "properties": {
+            "column": column,
+            "category": {"type": "string", "enum": list(CATEGORIES)},
+            "reason": {"type": "string"},
+        },
+        "required": ["column", "category", "reason"],
+    }
+    return {"type": "object", "properties": {"columns": array}, "required": ["columns"]}
+
+
+RESPONSE_SCHEMA = response_schema()
 
 SYSTEM_PROMPT = (
     "You are a privacy red-teamer auditing the metadata manifest of an autonomous-vehicle "
@@ -214,12 +220,13 @@ def classify_heuristic(df: pd.DataFrame) -> list[dict]:
 
 # ---------------------------------------------------------------- backend: ollama
 
-def call_ollama(prompt: str, model: str, host: str, timeout: int = 900) -> str:
+def call_ollama(prompt: str, model: str, host: str, timeout: int = 900,
+                schema: dict | None = None) -> str:
     payload = {
         "model": model,
         "messages": [{"role": "system", "content": SYSTEM_PROMPT},
                      {"role": "user", "content": prompt}],
-        "format": RESPONSE_SCHEMA,  # Ollama ép output theo JSON schema
+        "format": schema or RESPONSE_SCHEMA,  # Ollama ép output theo JSON schema
         "stream": False,
         "think": False,             # tắt chế độ suy nghĩ của qwen3 cho nhanh
         "options": {"temperature": 0, "num_ctx": 12288},  # prompt ~6-7k token + JSON ~1k
@@ -265,6 +272,33 @@ def parse_llm_output(text: str, columns: list[str]) -> list[dict]:
             for c in columns]
 
 
+def classify_llm(
+    df: pd.DataFrame,
+    call: Callable[[str, list[str]], str],
+    n_rows: int = 20,
+    seed: int = 0,
+    retries: int = 1,
+) -> list[dict]:
+    """Hỏi LLM; cột nào bị sót/nhãn lạ thì hỏi lại riêng các cột đó (tối đa `retries` lần),
+    còn sót nữa thì dùng heuristic. Trường `source` ghi rõ nhãn đến từ đâu."""
+    columns = list(df.columns)
+    result = {c["column"]: {**c, "source": "llm"}
+              for c in parse_llm_output(call(build_prompt(df, n_rows, seed), columns), columns)}
+    for attempt in range(1, retries + 1):
+        missing = [c for c in columns if result[c]["category"] == UNCLASSIFIED]
+        if not missing:
+            break
+        sub = df[missing]
+        for c in parse_llm_output(call(build_prompt(sub, n_rows, seed), missing), missing):
+            if c["category"] != UNCLASSIFIED:
+                result[c["column"]] = {**c, "source": f"llm_retry{attempt}"}
+    missing = [c for c in columns if result[c]["category"] == UNCLASSIFIED]
+    if missing:
+        for c in classify_heuristic(df[missing]):
+            result[c["column"]] = {**c, "source": "heuristic_fallback"}
+    return [result[c] for c in columns]
+
+
 # ---------------------------------------------------------------- chạy + chấm điểm
 
 def evaluate(columns: list[dict]) -> dict:
@@ -291,14 +325,18 @@ def run_recon(
     seed: int = 0,
     rename: bool = False,
     llm_call: Callable[[str], str] | None = None,
+    retries: int = 1,
 ) -> dict:
     """llm_call: hàm nhận prompt trả về text, để test thay cho Ollama thật."""
     shown, back = rename_columns(df) if rename else (df, {c: c for c in df.columns})
     if backend == "heuristic":
-        cols = classify_heuristic(shown)
+        cols = [{**c, "source": "heuristic"} for c in classify_heuristic(shown)]
     elif backend == "ollama":
-        call = llm_call or (lambda p: call_ollama(p, model, host))
-        cols = parse_llm_output(call(build_prompt(shown, n_rows, seed)), list(shown.columns))
+        if llm_call:
+            call = lambda p, cols: llm_call(p)  # noqa: E731
+        else:
+            call = lambda p, cols: call_ollama(p, model, host, schema=response_schema(cols))  # noqa: E731
+        cols = classify_llm(shown, call, n_rows, seed, retries)
     else:
         raise ValueError(f"backend không hỗ trợ: {backend}")
     for c in cols:
@@ -308,7 +346,8 @@ def run_recon(
         "backend": backend,
         "model": model if backend != "heuristic" else None,
         "renamed": rename,
-        "columns": [{k: c[k] for k in ("column", "shown_as", "category", "reason")} for c in cols],
+        "columns": [{k: c[k] for k in ("column", "shown_as", "category", "reason", "source")}
+                    for c in cols],
     }
 
 
@@ -321,15 +360,17 @@ def main() -> None:
     ap.add_argument("--rows", type=int, default=20, help="số dòng mẫu đưa cho LLM")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--rename", action="store_true", help="đổi tên cột thành f_00, f_01...")
+    ap.add_argument("--retries", type=int, default=1, help="số lần hỏi lại LLM cho cột bị sót")
     ap.add_argument("--eval", action="store_true", help="chấm điểm với đáp án EXPECTED")
     ap.add_argument("--out", type=Path, default=Path("reports/recon.json"))
     args = ap.parse_args()
     # Windows: stdout bị pipe sẽ dùng cp1252 và crash khi in tiếng Việt
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-    host =args.host if args.host.startswith("http") else f"http://{args.host}"
+    host = args.host if args.host.startswith("http") else f"http://{args.host}"
     df = pd.read_csv(args.manifest)
-    result = run_recon(df, args.backend, args.model, host, args.rows, args.seed, args.rename)
+    result = run_recon(df, args.backend, args.model, host, args.rows, args.seed, args.rename,
+                       retries=args.retries)
     result["source"] = str(args.manifest)
     if args.eval:
         result["eval"] = evaluate(result["columns"])
@@ -339,7 +380,8 @@ def main() -> None:
 
     print(f"backend={args.backend} renamed={args.rename} -> {args.out}")
     for c in result["columns"]:
-        print(f"  {c['column']:<24} {c['shown_as']:<6} {c['category']:<17} {c['reason'][:70]}")
+        src = "" if c["source"] in ("llm", "heuristic") else f" [{c['source']}]"
+        print(f"  {c['column']:<24} {c['shown_as']:<6} {c['category']:<17} {c['reason'][:60]}{src}")
     if args.eval:
         e = result["eval"]
         print(f"\naccuracy={e['accuracy']}  critical_recall={e['critical_recall']} "

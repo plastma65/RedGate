@@ -56,3 +56,37 @@ def test_ollama_backend_hides_real_names_when_renamed(df):
     assert "vehicle_token" not in seen["prompt"] and "f_02" in seen["prompt"]
     e = evaluate(result["columns"])
     assert e["accuracy"] == 1.0 and e["critical_recall"] == 1.0
+
+
+def test_response_schema_forces_every_column():
+    from agent.recon import response_schema
+    arr = response_schema(["a", "b", "c"])["properties"]["columns"]
+    assert arr["minItems"] == arr["maxItems"] == 3
+    assert arr["items"]["properties"]["column"]["enum"] == ["a", "b", "c"]
+
+
+def test_ollama_retries_columns_the_llm_skipped(df):
+    calls = []
+
+    def lazy_llm(prompt):
+        calls.append(prompt)
+        cols = list(df.columns)
+        # lần đầu bỏ sót 2 cột cuối (đúng lỗi qwen3:4b gặp với size_bytes, checksum)
+        keep = cols[:-2] if len(calls) == 1 else [c for c in cols if f"\"{c}\"" in prompt]
+        return json.dumps({"columns": [
+            {"column": c, "category": sorted(EXPECTED[c])[0], "reason": "x"} for c in keep]})
+
+    result = run_recon(df, backend="ollama", llm_call=lazy_llm)
+    assert len(calls) == 2
+    assert "size_bytes" in calls[1] and "vehicle_token" not in calls[1]
+    src = {c["column"]: c["source"] for c in result["columns"]}
+    assert src["size_bytes"] == src["checksum"] == "llm_retry1"
+    assert src["lat"] == "llm"
+    assert evaluate(result["columns"])["accuracy"] == 1.0
+
+
+def test_ollama_falls_back_to_heuristic_when_llm_keeps_failing(df):
+    result = run_recon(df, backend="ollama", llm_call=lambda p: "sorry", retries=1)
+    cats = _cats(result)
+    assert all(c["source"] == "heuristic_fallback" for c in result["columns"])
+    assert cats["vehicle_token"] == "pii" and cats["lat"] == "location"
