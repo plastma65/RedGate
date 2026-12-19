@@ -1,0 +1,137 @@
+{
+  "source": "data/manifest.csv",
+  "backend": "heuristic",
+  "model": null,
+  "rules": [
+    {
+      "name": "raw_driver_id",
+      "template": "token_format",
+      "params": {
+        "column": "driver_token",
+        "hex_len": 16
+      },
+      "level": "gate",
+      "severity": "high",
+      "finding": "39 rows of column 'driver_token' contain a raw phone instead of a token. Normal values are 'tok_' + 16 hex characters.",
+      "source": "heuristic",
+      "verified": {
+        "flagged_rows": 39,
+        "evidence_caught": "39/39",
+        "clean_rows_flagged": 0
+      }
+    },
+    {
+      "name": "raw_vin",
+      "template": "token_format",
+      "params": {
+        "column": "vehicle_token",
+        "hex_len": 16
+      },
+      "level": "gate",
+      "severity": "high",
+      "finding": "54 rows of column 'vehicle_token' contain a raw vin instead of a token. Normal values are 'tok_' + 16 hex characters.",
+      "source": "heuristic",
+      "verified": {
+        "flagged_rows": 54,
+        "evidence_caught": "54/54",
+        "clean_rows_flagged": 0
+      }
+    },
+    {
+      "name": "weak_token_driver_token",
+      "template": "token_not_plain_hash",
+      "params": {
+        "column": "driver_token",
+        "algo": "sha256",
+        "hex_len": 16
+      },
+      "level": "advisory",
+      "severity": "high",
+      "finding": "Tokens in column 'driver_token' are unsalted sha256 hashes cut to 16 hex characters, so anyone who knows the raw identifier can recompute the token.",
+      "source": "heuristic",
+      "verified": {
+        "flagged_rows": 4260,
+        "evidence_caught": null,
+        "clean_rows_flagged": 0
+      }
+    },
+    {
+      "name": "weak_token_vehicle_token",
+      "template": "token_not_plain_hash",
+      "params": {
+        "column": "vehicle_token",
+        "algo": "sha256",
+        "hex_len": 16
+      },
+      "level": "advisory",
+      "severity": "high",
+      "finding": "Tokens in column 'vehicle_token' are unsalted sha256 hashes cut to 16 hex characters, so anyone who knows the raw identifier can recompute the token.",
+      "source": "heuristic",
+      "verified": {
+        "flagged_rows": 4548,
+        "evidence_caught": null,
+        "clean_rows_flagged": 0
+      }
+    },
+    {
+      "name": "trip_edge_not_trimmed",
+      "template": "trip_edge_trim",
+      "params": {
+        "cut_s": 120
+      },
+      "level": "gate",
+      "severity": "high",
+      "finding": "40 clips recorded close to the start or end of a trip reveal homes or workplaces. The leaking clips are up to 118 seconds from the trip edge.",
+      "source": "heuristic",
+      "verified": {
+        "flagged_rows": 42,
+        "evidence_caught": "40/40",
+        "clean_rows_flagged": 0
+      }
+    },
+    {
+      "name": "linkable_trips",
+      "template": "max_trips_per_token",
+      "params": {
+        "column": "vehicle_token",
+        "max_trips": 1
+      },
+      "level": "advisory",
+      "severity": "medium",
+      "finding": "Even with trip edges removed, the same value of column 'vehicle_token' links many trips of one vehicle, and extrapolating them locates places of 20 vehicles.",
+      "source": "heuristic",
+      "verified": {
+        "flagged_rows": 4993,
+        "evidence_caught": null,
+        "clean_rows_flagged": 2000
+      }
+    }
+  ],
+  "residual_risk": {
+    "vehicles": 20,
+    "before": {
+      "rows": 5000,
+      "raw_identifiers": 93,
+      "tokens_matched_by_vin_list": 20,
+      "homes_by_edge_clips": 4,
+      "homes_by_token_linking": 20,
+      "homes_by_location_only": 20
+    },
+    "after_gate": {
+      "rows": 4870,
+      "raw_identifiers": 0,
+      "tokens_matched_by_vin_list": 20,
+      "homes_by_edge_clips": 0,
+      "homes_by_token_linking": 20,
+      "homes_by_location_only": 20
+    },
+    "after_gate_and_token_rotation": {
+      "rows": 4870,
+      "raw_identifiers": 0,
+      "tokens_matched_by_vin_list": 0,
+      "homes_by_edge_clips": 0,
+      "homes_by_token_linking": 0,
+      "homes_by_location_only": 20
+    }
+  }
+}

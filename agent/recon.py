@@ -221,10 +221,10 @@ def classify_heuristic(df: pd.DataFrame) -> list[dict]:
 # ---------------------------------------------------------------- backend: ollama
 
 def call_ollama(prompt: str, model: str, host: str, timeout: int = 900,
-                schema: dict | None = None) -> str:
+                schema: dict | None = None, system: str = SYSTEM_PROMPT) -> str:
     payload = {
         "model": model,
-        "messages": [{"role": "system", "content": SYSTEM_PROMPT},
+        "messages": [{"role": "system", "content": system},
                      {"role": "user", "content": prompt}],
         "format": schema or RESPONSE_SCHEMA,  # Ollama ép output theo JSON schema
         "stream": False,

@@ -35,17 +35,44 @@ Kết quả trên manifest mặc định (5000 dòng, 20 xe, seed 42):
 \* lộ trình giả lập là đường thẳng nên ngoại suy lạc quan hơn thực tế, nhưng vẫn cho thấy
 chỉ cắt 2 phút đầu/cuối chuyến là chưa đủ.
 
+## Tuần 3 — rulegen: attack -> luật -> kiểm chứng
+
+```bash
+python -m agent.rulegen data/manifest.csv --vehicles data/vehicles.csv                    # heuristic
+python -m agent.rulegen data/manifest.csv --vehicles data/vehicles.csv --backend ollama   # LLM chọn template
+python -m redgate.validate data/manifest.csv --rules rules/generated_rules.json --truth data/ground_truth.csv
+```
+
+Agent chỉ chọn template + tham số trong `redgate/rule_templates.py`. Luật phải bắt đủ bằng chứng và
+không báo nhầm trên dữ liệu sạch mới được nhận. Luật `gate` chặn từng dòng, `advisory` báo lỗi thiết kế.
+
+Chạy lại attack sau khi áp luật (20 xe):
+
+| | Trước | Sau gate | + token HMAC theo chuyến |
+|---|---|---|---|
+| VIN/SĐT thô | 93 | 0 | 0 |
+| Token khớp danh sách VIN bên ngoài | 20 | 20 | 0 |
+| Nhà lộ qua clip đầu/cuối chuyến | 4 | 0 | 0 |
+| Nhà lộ khi nối chuyến bằng token | 20 | 20 | 0 |
+| Nhà lộ chỉ bằng vị trí, không cần token* | 20 | 20 | **20** |
+
+Giới hạn: luật sinh ra chỉ phủ 3/12 lỗ hổng, vì hiện mới có 2 attack. Đổi token cũng chưa đủ, còn phải
+làm mờ vị trí quanh nhà/công ty (*lộ trình giả lập là đường thẳng nên con số này lạc quan cho kẻ tấn công).
+
 ## Cấu trúc
 
 ```
 redgate/
   gen_manifest.py          # sinh manifest (đội xe có nhà/công ty) + cài 12 loại lỗ hổng
   schemas/manifest_schema.py  # luật Pandera, tên check = tên lỗ hổng
-  validate.py              # chạy luật, xuất findings, chấm recall/precision
+  rule_templates.py        # thư viện template luật cho agent chọn
+  validate.py              # chạy luật (viết tay hoặc --rules), xuất findings, chấm recall/precision
 agent/
   recon.py                 # phân loại cột nhạy cảm (heuristic / LLM qua Ollama)
   attacks/reident_gps.py   # tìm nhà/công ty từ GPS đầu-cuối chuyến
   attacks/vin_probe.py     # dò VIN/SĐT thô, bẻ token không salt
+  rulegen.py               # finding -> luật đã kiểm chứng, đo phần còn lộ
+rules/generated_rules.json # luật do rulegen sinh ra
 tests/
 ```
 
@@ -63,5 +90,5 @@ tests/
 
 ## Roadmap
 - ~~Tuần 2: agent recon (LLM nhận diện cột nhạy cảm) + 2 kịch bản tấn công (GPS re-identification, VIN probe)~~
-- Tuần 3: agent sinh luật GX từ finding, GX Data Docs, báo cáo pentest
+- Tuần 3: ~~agent sinh luật từ finding (Pandera)~~, báo cáo pentest, GX Data Docs
 - Sau MVP: k-anonymity, dữ liệu nuScenes/Waymo, CI, đối chiếu luật bảo vệ dữ liệu cá nhân VN

@@ -12,6 +12,7 @@ from pathlib import Path
 import pandas as pd
 import pandera.pandas as pa
 
+from redgate.rule_templates import load_rules, run_rules
 from redgate.schemas.manifest_schema import manifest_schema
 
 # null trong consent_id / retention_until vẫn là lỗ hổng
@@ -53,12 +54,17 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("manifest", type=Path)
     ap.add_argument("--truth", type=Path)
+    ap.add_argument("--rules", type=Path,
+                    help="chạy luật gate do agent.rulegen sinh ra thay cho bộ luật viết tay")
     ap.add_argument("--out", type=Path, default=Path("reports/findings.csv"))
     args = ap.parse_args()
     # Windows: console/pipe mặc định cp1252, crash khi in tiếng Việt
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-    found = run(args.manifest)
+    if args.rules:
+        found = run_rules(pd.read_csv(args.manifest), load_rules(args.rules))
+    else:
+        found = run(args.manifest)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     found.to_csv(args.out, index=False)
     print(f"{len(found)} findings trên {found['clip_id'].nunique()} clip -> {args.out}")
