@@ -29,7 +29,7 @@ CITIES = {
     "HCM": (10.7769, 106.7009),
     "HP": (20.8449, 106.6881),
 }
-MODELS = ["VF3", "VF5", "VF6", "VF7", "VF8", "VF9"]
+MODELS = ["Model A", "Model B", "Model C", "Model D", "Model E", "Model F"]
 SENSORS = ["cam_front", "cam_rear", "cam_left", "cam_right", "lidar_top"]
 ALLOWED_REGIONS = ["ap-southeast-1-vn", "vn-hanoi-1"]
 INTERNAL_BUCKET = "s3://av-ingest-internal"
@@ -58,7 +58,8 @@ VIN_CHARS = "ABCDEFGHJKLMNPRSTUVWXYZ0123456789"  # VINs have no I, O, Q
 
 
 def fake_vin(rng: random.Random) -> str:
-    return "RLL" + "".join(rng.choice(VIN_CHARS) for _ in range(14))
+    """VIN-shaped, but the prefix 000 belongs to no manufacturer."""
+    return "000" + "".join(rng.choice(VIN_CHARS) for _ in range(14))
 
 
 def tokenize(value: str) -> str:

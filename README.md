@@ -175,3 +175,7 @@ tests/     run with: pytest -q
 - One installable command: `redgate scan`, `redgate release`
 - Evaluation on public driving datasets such as nuScenes
 - More attacks and Great Expectations export
+
+## License
+
+[MIT](LICENSE)

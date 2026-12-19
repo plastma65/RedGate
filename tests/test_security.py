@@ -120,7 +120,7 @@ def test_probe_finds_column_of_only_phone_numbers(clean, tmp_path):
 
 
 @pytest.mark.parametrize("value, kind", [
-    ("RLLABCDEFGH123456", "vin"), ("rllabcdefgh123456", "vin"), (" RLLABCDEFGH123456 ", "vin"),
+    ("000ABCDEFGH123456", "vin"), ("000abcdefgh123456", "vin"), (" 000ABCDEFGH123456 ", "vin"),
     ("0900000000", "phone"), ("+84 900 000 000", "phone"), ("0900.000.000", "phone"),
     ("tok_0123456789abcdef", None), ("2026-09-01", None), (None, None), (900000000, None),
 ])
