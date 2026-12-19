@@ -29,6 +29,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from redgate.manifest_io import read_manifest
+
 EDGE_CUT_S = 120
 METERS_PER_DEG = 111_320
 
@@ -160,7 +162,7 @@ def main() -> None:
     args = ap.parse_args()
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-    df = pd.read_csv(args.manifest)
+    df = read_manifest(args.manifest)
     methods = tuple(m.strip() for m in args.methods.split(",") if m.strip())
     places = attack(df, args.entity, args.cut, methods, args.radius, args.min_trips)
     result = {"attack": "reident_gps", "source": str(args.manifest), "methods": list(methods),

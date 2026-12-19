@@ -1,5 +1,8 @@
 """Create a release manifest: violations blocked + sensitive places hidden + tokens rotated per trip.
 
+Only the columns of redgate/schemas/manifest_schema.py are released; any other column is removed. A row is
+blocked if it breaks a handwritten rule, a generated gate rule, or holds a raw VIN/phone in any column.
+
 --places is an internal CSV with 3 columns vehicle_token, lat, lon: one sensitive place per row
 (home, workplace, parking lot...); a vehicle may have many rows. The synthetic vehicles.csv also works.
 
@@ -12,8 +15,9 @@ their location and every link back to the original trip (--drop removes the clip
 trip_offset_s and trip_duration_s are removed too: with them, extrapolating to second 0 finds the home
 no matter how large R is.
 
-Run (keep the key secret and reuse it for every release):
-  $env:REDGATE_KEY = "<secret string, at least 16 characters>"
+Run (create the key once, store it in a password manager and reuse it for every release):
+  python -c "import secrets; print(secrets.token_hex(32))"
+  Put the result in the REDGATE_KEY environment variable, then:
   python -m redgate.sanitize data/manifest.csv --places data/vehicles.csv --rules rules/generated_rules.json
 """
 from __future__ import annotations
@@ -28,7 +32,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from redgate.manifest_io import raw_kind, read_manifest
 from redgate.rule_templates import load_rules, run_rules
+from redgate.schemas.manifest_schema import manifest_schema
+from redgate.validate import DATASET, run_frame
 
 METERS_PER_DEG = 111_320
 TIMING_COLUMNS = ["trip_offset_s", "trip_duration_s"]
@@ -36,6 +43,33 @@ TIMING_COLUMNS = ["trip_offset_s", "trip_duration_s"]
 # consent_id may be shared by one person. To fetch a hidden clip's file, look it up internally by clip_id.
 LINKING_COLUMNS = ["storage_uri", "checksum", "consent_id"]
 DEFAULT_RADIUS_M = 2000
+APPROVED_COLUMNS = list(manifest_schema.columns)
+MIN_KEY_LENGTH = 32
+
+
+def load_key(value: str) -> bytes:
+    """Reject keys that can be guessed: with the key, anyone can recompute tokens and zone centers."""
+    if (len(value) < MIN_KEY_LENGTH or len(set(value)) < 10
+            or value.lower().startswith(("<", "your-", "your_", "changeme"))):
+        raise ValueError(f"REDGATE_KEY must be a random secret of at least {MIN_KEY_LENGTH} characters. Create one "
+                         'with: python -c "import secrets; print(secrets.token_hex(32))"')
+    return value.encode()
+
+
+def approved(df: pd.DataFrame) -> pd.DataFrame:
+    """Allowlist: a column nobody reviewed (driver_name, phone...) must never be released."""
+    return df[[c for c in df.columns if c in APPROVED_COLUMNS]]
+
+
+def gate(df: pd.DataFrame, rules: list[dict]) -> pd.DataFrame:
+    """Keep only rows that pass every rule. Stop if the file itself is malformed."""
+    found = run_frame(df)
+    broken = sorted(found.loc[found["clip_id"] == DATASET, "vuln"])
+    if broken:
+        raise ValueError(f"the manifest structure is invalid: {', '.join(broken)}")
+    raw = df.map(raw_kind).notna().any(axis=1)
+    bad = set(found["clip_id"]) | set(run_rules(df, rules)["clip_id"])
+    return df[~(df["clip_id"].isin(bad) | raw)].reset_index(drop=True)
 
 
 def _unit(key: bytes, msg: str) -> float:
@@ -96,10 +130,14 @@ def _token(key: bytes, msg: str) -> str:
 
 
 def rotate_tokens(df: pd.DataFrame, key: bytes, per: str = "trip_id") -> pd.DataFrame:
-    """New token = HMAC(key, old token + trip_id): one token per trip, not reversible."""
+    """New token = HMAC(key, old token + trip_id): one token per trip, not reversible. Same for consent_id."""
     out = df.copy()
     for col in ("vehicle_token", "driver_token"):
         out[col] = [_token(key, f"{col}|{v}|{x}") for v, x in zip(df[col], df[per])]
+    # one person may reuse a consent_id, which would link trips again
+    if "consent_id" in df:
+        out["consent_id"] = [None if pd.isna(v) else "cst_" + _token(key, f"consent|{v}|{x}")[4:]
+                             for v, x in zip(df["consent_id"], df[per])]
     return out
 
 
@@ -116,6 +154,7 @@ def unlink(df: pd.DataFrame, key: bytes) -> pd.DataFrame:
 
 def sanitize(df: pd.DataFrame, places: pd.DataFrame, radius_m: float, key: bytes,
              drop: bool = False) -> pd.DataFrame:
+    df = approved(df)
     hide = in_zone(df, places, radius_m, key)
     parts = [rotate_tokens(df[~hide], key)] + ([] if drop else [unlink(df[hide], key)])
     # sort by clip_id (random): the original row order shows which clips belong together
@@ -127,25 +166,28 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("manifest", type=Path)
     ap.add_argument("--places", type=Path, required=True, help="sensitive places per vehicle (internal use only)")
-    ap.add_argument("--rules", type=Path, required=True, help="gate rules applied before hiding places")
+    ap.add_argument("--rules", type=Path, required=True, help="generated gate rules, applied on top of the handwritten ones")
     ap.add_argument("--radius", type=float, default=DEFAULT_RADIUS_M, help="protected zone radius (m)")
     ap.add_argument("--drop", action="store_true", help="remove clips inside zones instead of only their location")
     ap.add_argument("--out", type=Path, default=Path("data/manifest_release.csv"))
     args = ap.parse_args()
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-    key = os.environ.get("REDGATE_KEY", "").encode()
-    if len(key) < 16:
-        sys.exit("Set the REDGATE_KEY environment variable (at least 16 characters); reuse it for every release.")
-    if args.radius <= 0:
+    if not args.radius > 0:
         sys.exit("--radius must be greater than 0")
-    df = pd.read_csv(args.manifest)
-    bad = set(run_rules(df, load_rules(args.rules))["clip_id"])
-    gated = df[~df["clip_id"].isin(bad)].reset_index(drop=True)
-    out = sanitize(gated, load_places(args.places), args.radius, key, args.drop)
+    try:
+        key = load_key(os.environ.get("REDGATE_KEY", ""))
+        df = read_manifest(args.manifest)
+        removed = [c for c in df.columns if c not in APPROVED_COLUMNS]
+        if removed:
+            print(f"Removed {len(removed)} unapproved columns: {', '.join(removed)}")
+        gated = gate(approved(df), load_rules(args.rules))
+        out = sanitize(gated, load_places(args.places), args.radius, key, args.drop)
+    except ValueError as e:
+        sys.exit(f"Nothing released: {e}")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     out.to_csv(args.out, index=False)
-    print(f"{len(df)} clips -> {len(gated)} after gate rules -> released {len(out)} clips, "
+    print(f"{len(df)} clips -> {len(gated)} after all rules -> released {len(out)} clips, "
           f"{out['lat'].notna().sum()} with location (R={args.radius:.0f} m) -> {args.out}")
 
 

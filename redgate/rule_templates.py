@@ -22,10 +22,7 @@ import pandas as pd
 import pandera.pandas as pa
 from pandera.pandas import Check, DataFrameSchema
 
-RAW_PATTERNS = {
-    "vin": re.compile(r"^[A-HJ-NPR-Z0-9]{17}$"),
-    "phone": re.compile(r"^(0|\+?84)\d{9}$"),
-}
+from redgate.manifest_io import RAW_PATTERNS, normalize, raw_kind
 
 
 class RuleError(ValueError):
@@ -33,21 +30,17 @@ class RuleError(ValueError):
 
 
 def _matches(s: pd.Series, pattern: re.Pattern) -> pd.Series:
-    return s.map(lambda v: isinstance(v, str) and bool(pattern.match(v))).astype(bool)
-
-
-def _is_raw(s: pd.Series) -> pd.Series:
-    return _matches(s, RAW_PATTERNS["vin"]) | _matches(s, RAW_PATTERNS["phone"])
+    return s.map(lambda v: isinstance(v, str) and bool(pattern.fullmatch(v))).astype(bool)
 
 
 # Each function returns one bool per row: True = the row passes.
 
 def _token_format(df: pd.DataFrame, p: dict) -> pd.Series:
-    return _matches(df[p["column"]], re.compile(rf"^tok_[0-9a-f]{{{p['hex_len']}}}$"))
+    return _matches(df[p["column"]], re.compile(rf"tok_[0-9a-f]{{{p['hex_len']}}}"))
 
 
 def _no_raw_identifier(df: pd.DataFrame, p: dict) -> pd.Series:
-    return ~_matches(df[p["column"]], RAW_PATTERNS[p["kind"]])
+    return df[p["column"]].map(raw_kind) != p["kind"]
 
 
 def _trip_edge_trim(df: pd.DataFrame, p: dict) -> pd.Series:
@@ -63,7 +56,8 @@ def _max_decimals(df: pd.DataFrame, p: dict) -> pd.Series:
 def _token_not_plain_hash(df: pd.DataFrame, p: dict) -> pd.Series:
     """A token must not equal the unsalted hash of a raw value found in the same column."""
     s = df[p["column"]]
-    raw = s[_is_raw(s)].unique()
+    raw = s[s.map(raw_kind).notna()].unique()
+    raw = {x for v in raw for x in (v, normalize(v))}
     bad = {"tok_" + hashlib.new(p["algo"], v.encode()).hexdigest()[:p["hex_len"]] for v in raw}
     return ~s.isin(bad)
 

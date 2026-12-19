@@ -24,17 +24,18 @@ from pathlib import Path
 
 import pandas as pd
 
-VIN_RE = re.compile(r"^[A-HJ-NPR-Z0-9]{17}$")
-PHONE_RE = re.compile(r"^(0|\+?84)\d{9}$")
+from redgate.manifest_io import normalize, raw_kind, read_manifest
+
 TOKEN_RE = re.compile(r"^(?P<prefix>[a-z]+_)(?P<hex>[0-9a-f]{8,64})$")
 KIND_TO_VULN = {"vin": "raw_vin", "phone": "raw_driver_id"}
 ALGOS = ("md5", "sha1", "sha256")
 PHONE_SPACE = 10 ** 8  # "09" + 8 digits
 
 
-def mask(value: str) -> str:
-    """Never print a full sensitive value in a report."""
-    return value[:3] + "*" * (len(value) - 5) + value[-2:] if len(value) > 6 else "***"
+def mask(value: str, kind: str) -> str:
+    """Never show any digit of a phone number: 098*****37 leaves only 1e5 candidates, and the unsalted
+    tokens in the manifest confirm the right one. A VIN keeps only its public manufacturer prefix."""
+    return "*" * 10 if kind == "phone" else normalize(value)[:3] + "*" * 14
 
 
 def probe(df: pd.DataFrame, id_col: str = "clip_id", columns: list[str] | None = None) -> list[dict]:
@@ -43,10 +44,10 @@ def probe(df: pd.DataFrame, id_col: str = "clip_id", columns: list[str] | None =
     hits = []
     for col in cols:
         for idx, v in df[col].dropna().astype(str).items():
-            kind = "vin" if VIN_RE.match(v) else "phone" if PHONE_RE.match(v) else None
+            kind = raw_kind(v)
             if kind:
                 hits.append({"clip_id": df.at[idx, id_col], "column": col, "kind": kind,
-                             "value": v, "masked": mask(v)})
+                             "value": v, "masked": mask(v, kind)})
     return hits
 
 
@@ -62,7 +63,7 @@ def guess_token_scheme(df: pd.DataFrame, hits: list[dict]) -> dict[str, dict]:
         present = set(tokens)
         for algo in ALGOS:
             confirmed = [h["value"] for h in hits if h["column"] == col
-                         and prefix + hashlib.new(algo, h["value"].encode()).hexdigest()[:length] in present]
+                         and tokenize(h["value"], {"prefix": prefix, "algo": algo, "hex_len": length}) & present]
             if confirmed:
                 schemes[col] = {"algo": algo, "prefix": prefix, "hex_len": length, "salted": False,
                                 "confirmed_by": len(confirmed)}
@@ -70,8 +71,10 @@ def guess_token_scheme(df: pd.DataFrame, hits: list[dict]) -> dict[str, dict]:
     return schemes
 
 
-def tokenize(value: str, scheme: dict) -> str:
-    return scheme["prefix"] + hashlib.new(scheme["algo"], value.encode()).hexdigest()[:scheme["hex_len"]]
+def tokenize(value: str, scheme: dict) -> set[str]:
+    """Possible tokens of a raw value: hashed as written, or in canonical form."""
+    return {scheme["prefix"] + hashlib.new(scheme["algo"], v.encode()).hexdigest()[:scheme["hex_len"]]
+            for v in (value, normalize(value))}
 
 
 def link(df: pd.DataFrame, hits: list[dict], schemes: dict[str, dict]) -> list[dict]:
@@ -86,10 +89,9 @@ def link(df: pd.DataFrame, hits: list[dict], schemes: dict[str, dict]) -> list[d
         col = h["column"]
         mask_rows = df[col] == h["value"]
         if col in schemes:
-            mask_rows |= df[col] == tokenize(h["value"], schemes[col])
+            mask_rows |= df[col].isin(tokenize(h["value"], schemes[col]))
         rows = df[mask_rows]
         out.append({"column": col, "kind": h["kind"], "masked": h["masked"],
-                    "token": tokenize(h["value"], schemes[col]) if col in schemes else None,
                     "linked_clips": len(rows), "linked_trips": rows["trip_id"].nunique()})
     return sorted(out, key=lambda x: -x["linked_clips"])
 
@@ -142,7 +144,7 @@ def main() -> None:
     args = ap.parse_args()
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-    df = pd.read_csv(args.manifest)
+    df = read_manifest(args.manifest)
     result = {"attack": "vin_probe", "source": str(args.manifest), **attack(df, not args.no_bench)}
     if args.truth:
         hits = probe(df)

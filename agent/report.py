@@ -20,6 +20,7 @@ import pandas as pd
 
 from agent.recon import classify_heuristic
 from agent.rulegen import collect_findings
+from redgate.manifest_io import read_manifest
 from redgate.rule_templates import run_rules
 from redgate.validate import run as run_manual_rules
 
@@ -104,7 +105,6 @@ def build_findings(df: pd.DataFrame, vin: dict, gps: dict, rules: dict) -> list[
             ev.append(f"{len(f['evidence'])} rows contain a raw value, {len(links)} distinct values in total.")
             if links:
                 top = max(links, key=lambda l: l["linked_clips"])
-                # do not even print the masked form (098*****37): it leaves only 1e5 candidate phones
                 ev.append(f"Worst case: one value exposes {top['linked_clips']} clips "
                           f"from {top['linked_trips']} trips.")
         elif kind == "weak_token":
@@ -260,7 +260,7 @@ def main() -> None:
     args = ap.parse_args()
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-    df = pd.read_csv(args.manifest)
+    df = read_manifest(args.manifest)
     vin, gps, rules = load(args.vin), load(args.gps), load(args.rules)
     try:
         check_fresh(df, vin, gps, rules)

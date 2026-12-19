@@ -6,7 +6,7 @@ reports/recon.json.
 
 Backends:
   heuristic  regex rules on values + column names, offline; the baseline to compare the LLM with
-  ollama     a local LLM through Ollama; the data never leaves the machine
+  ollama     a local LLM through Ollama; other machines are refused unless --allow-remote-llm is set
 
 Run:
   python -m agent.recon data/manifest.csv --backend heuristic --eval
@@ -19,16 +19,20 @@ by VALUES instead of guessing from names. Results are mapped back to the origina
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Callable
 
 import pandas as pd
+
+from redgate.manifest_io import raw_kind, read_manifest
 
 CATEGORIES = {
     "pii": "direct identifier of a person/vehicle, or a pseudonymous token standing in for one "
@@ -154,8 +158,6 @@ def rename_columns(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, str]]:
 
 # ---------------------------------------------------------------- backend: heuristic
 
-VIN_RE = re.compile(r"^[A-HJ-NPR-Z0-9]{17}$")
-PHONE_RE = re.compile(r"^(0|\+?84)\d{9}$")
 TOKEN_RE = re.compile(r"^tok_[0-9a-f]{8,}$")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[a-z]{2,}$", re.I)
 DATETIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")
@@ -183,13 +185,14 @@ def classify_heuristic(df: pd.DataFrame) -> list[dict]:
         s = df[col].dropna()
         vals = [str(v) for v in s.head(200)]
         cat, reason = None, ""
-        for pattern, label, why in [
-            (VIN_RE, "pii", "values match the VIN format"),
-            (PHONE_RE, "pii", "values match Vietnamese phone numbers"),
-            (TOKEN_RE, "pii", "pseudonymous token, linkable to one person/vehicle"),
-            (EMAIL_RE, "pii", "values are email addresses"),
+        kinds = [raw_kind(v) for v in vals]
+        for share, label, why in [
+            (kinds.count("vin") / max(len(vals), 1), "pii", "values match the VIN format"),
+            (kinds.count("phone") / max(len(vals), 1), "pii", "values match Vietnamese phone numbers"),
+            (_frac(vals, TOKEN_RE), "pii", "pseudonymous token, linkable to one person/vehicle"),
+            (_frac(vals, EMAIL_RE), "pii", "values are email addresses"),
         ]:
-            if _frac(vals, pattern) > 0.3:
+            if share > 0.3:
                 cat, reason = label, why
                 break
         if cat is None and pd.api.types.is_float_dtype(s) and len(s):
@@ -220,8 +223,31 @@ def classify_heuristic(df: pd.DataFrame) -> list[dict]:
 
 # ---------------------------------------------------------------- backend: ollama
 
-def call_ollama(prompt: str, model: str, host: str, timeout: int = 900,
-                schema: dict | None = None, system: str = SYSTEM_PROMPT) -> str:
+def resolve_host(host: str, allow_remote: bool = False) -> str:
+    """Return the Ollama base URL. Prompts hold raw sample rows, so other machines are refused unless
+    explicitly allowed."""
+    url = urllib.parse.urlsplit(host if "://" in host else f"http://{host}")
+    name = url.hostname or ""
+    if url.scheme not in ("http", "https") or not name:
+        raise ValueError(f"invalid Ollama host {host!r}")
+    if name == "0.0.0.0":  # OLLAMA_HOST doubles as the server's listen address
+        return f"{url.scheme}://127.0.0.1:{url.port or 11434}"
+    if not (_is_local(name) or allow_remote):
+        raise ValueError(f"Ollama host {name!r} is another machine and would receive raw sample data. "
+                         "Use a local server, or pass --allow-remote-llm if you accept that.")
+    return f"{url.scheme}://{url.netloc.rpartition('@')[2]}{url.path.rstrip('/')}"
+
+
+def _is_local(name: str) -> bool:
+    try:
+        return name == "localhost" or ipaddress.ip_address(name).is_loopback
+    except ValueError:
+        return False
+
+
+def call_ollama(prompt: str, model: str, host: str, timeout: int = 900, schema: dict | None = None,
+                system: str = SYSTEM_PROMPT, allow_remote: bool = False) -> str:
+    host = resolve_host(host, allow_remote)
     payload = {
         "model": model,
         "messages": [{"role": "system", "content": system},
@@ -232,12 +258,14 @@ def call_ollama(prompt: str, model: str, host: str, timeout: int = 900,
         "options": {"temperature": 0, "num_ctx": 12288},  # prompt ~6-7k token + JSON ~1k
     }
     req = urllib.request.Request(
-        f"{host.rstrip('/')}/api/chat",
+        f"{host}/api/chat",
         data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        # a local server never needs a proxy, and a proxy would see the data
+        proxy = [urllib.request.ProxyHandler({})] if _is_local(urllib.parse.urlsplit(host).hostname) else []
+        with urllib.request.build_opener(*proxy).open(req, timeout=timeout) as resp:
             return json.loads(resp.read())["message"]["content"]
     except urllib.error.HTTPError as e:
         raise RuntimeError(f"Ollama returned error {e.code}: {e.read().decode(errors='replace')}") from e
@@ -326,6 +354,7 @@ def run_recon(
     rename: bool = False,
     llm_call: Callable[[str], str] | None = None,
     retries: int = 1,
+    allow_remote: bool = False,
 ) -> dict:
     """llm_call: function taking a prompt and returning text, so tests can replace Ollama."""
     shown, back = rename_columns(df) if rename else (df, {c: c for c in df.columns})
@@ -335,7 +364,8 @@ def run_recon(
         if llm_call:
             call = lambda p, cols: llm_call(p)  # noqa: E731
         else:
-            call = lambda p, cols: call_ollama(p, model, host, schema=response_schema(cols))  # noqa: E731
+            call = lambda p, cols: call_ollama(p, model, host, schema=response_schema(cols),  # noqa: E731
+                                                 allow_remote=allow_remote)
         cols = classify_llm(shown, call, n_rows, seed, retries)
     else:
         raise ValueError(f"unsupported backend: {backend}")
@@ -357,6 +387,8 @@ def main() -> None:
     ap.add_argument("--backend", choices=["heuristic", "ollama"], default="heuristic")
     ap.add_argument("--model", default=os.environ.get("REDGATE_MODEL", "qwen3:4b"))
     ap.add_argument("--host", default=os.environ.get("OLLAMA_HOST", "http://localhost:11434"))
+    ap.add_argument("--allow-remote-llm", action="store_true",
+                    help="allow an Ollama host on another machine (it receives raw sample rows)")
     ap.add_argument("--rows", type=int, default=20, help="sample rows shown to the LLM")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--rename", action="store_true", help="rename columns to f_00, f_01...")
@@ -367,10 +399,15 @@ def main() -> None:
     # Windows: piped stdout defaults to cp1252 and crashes on non-Latin text
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-    host = args.host if args.host.startswith("http") else f"http://{args.host}"
-    df = pd.read_csv(args.manifest)
+    host = args.host
+    if args.backend == "ollama":
+        try:
+            host = resolve_host(host, args.allow_remote_llm)
+        except ValueError as e:
+            sys.exit(str(e))
+    df = read_manifest(args.manifest)
     result = run_recon(df, args.backend, args.model, host, args.rows, args.seed, args.rename,
-                       retries=args.retries)
+                       retries=args.retries, allow_remote=args.allow_remote_llm)
     result["source"] = str(args.manifest)
     if args.eval:
         result["eval"] = evaluate(result["columns"])
@@ -387,7 +424,7 @@ def main() -> None:
         print(f"\naccuracy={e['accuracy']}  critical_recall={e['critical_recall']} "
               f"(critical = {', '.join(CRITICAL)})")
         for w in e["wrong"]:
-            print(f"  SAI {w['column']}: got {w['got']}, expected {w['expected']}")
+            print(f"  WRONG {w['column']}: got {w['got']}, expected {w['expected']}")
 
 
 if __name__ == "__main__":

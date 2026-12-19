@@ -61,15 +61,25 @@ python -m agent.report data/manifest.csv
 
 ### Create a safer release
 
-Choose a secret key of at least 16 characters. Keep it private and reuse it for every release.
+Create a random key **once**:
 
 ```bash
-export REDGATE_KEY="your-long-secret-key"        # PowerShell: $env:REDGATE_KEY = "your-long-secret-key"
+python -c "import secrets; print(secrets.token_hex(32))"
+```
+
+Store it in a password manager and put it in the `REDGATE_KEY` environment variable for every release. Anyone who has
+the key can undo the protection, so never commit it. Weak or example keys are rejected.
+
+```bash
 python -m redgate.sanitize data/manifest.csv --places data/vehicles.csv --rules rules/generated_rules.json --radius 2000
 ```
 
 `--places` is an internal CSV with the columns `vehicle_token, lat, lon`, one sensitive place per row. Never publish
 this file or the key.
+
+A release contains only the approved columns listed in `redgate/schemas/manifest_schema.py`; every other column is
+removed. Rows that break any handwritten or generated rule, or that hold a raw VIN or phone number, are blocked. If the
+file is malformed, nothing is released.
 
 ## How it works
 
@@ -77,8 +87,8 @@ this file or the key.
 2. **Attack** (`agent/attacks/`) looks for raw identifiers, breaks weak tokens and locates homes from GPS.
 3. **Rules** (`agent/rulegen.py`) picks a rule from a fixed template library. A rule is accepted only if it catches all
    the evidence; rules that block rows must also raise no false alarms on clean data. The LLM never writes code.
-4. **Release** (`redgate/sanitize.py`) blocks bad rows, hides locations near sensitive places and changes tokens on
-   every trip. Hidden clips are kept, but can no longer be linked to their trip.
+4. **Release** (`redgate/sanitize.py`) blocks bad rows, hides locations near sensitive places and changes tokens and
+   consent ids on every trip. Hidden clips are kept, but can no longer be linked to their trip.
 
 ### How large should the protected zone be?
 
@@ -103,17 +113,23 @@ python -m agent.recon data/manifest.csv --backend ollama --eval
 python -m agent.rulegen data/manifest.csv --vehicles data/vehicles.csv --backend ollama
 ```
 
+Recon sends raw sample rows to the LLM, so RedGate refuses an Ollama server on another machine unless you pass
+`--allow-remote-llm`.
+
 If the LLM gives an invalid rule, RedGate rejects it and falls back to its built-in choice. In our test `qwen3:4b` chose
 4 of 6 rules correctly.
 
 ## Use it in CI
 
-`validate` exits with code 1 when it finds a violation:
+`validate` exits with code 1 when it finds a violation, including a missing or unexpected column:
 
 ```bash
 python -m redgate.validate data/manifest.csv                                      # 12 handwritten rules
 python -m redgate.validate data/manifest.csv --rules rules/generated_rules.json   # generated rules
 ```
+
+Use the first command as your gate. The generated rules cover only the leaks that the attacks found (3 of the 12 types
+below).
 
 <details>
 <summary>The 12 vulnerability types in the sample data</summary>
@@ -134,10 +150,10 @@ python -m redgate.validate data/manifest.csv --rules rules/generated_rules.json 
 
 - **Fixed column names.** RedGate currently expects the columns of the sample manifest. Rename yours to match; a
   configuration file is planned.
-- **Vietnamese phone numbers only.** Phone detection uses the Vietnamese format. For other countries, change `PHONE_RE` in
-  `agent/attacks/vin_probe.py` and `agent/recon.py`, and `RAW_PATTERNS` in `redgate/rule_templates.py`. VIN detection works for any
-  17-character VIN.
+- **Vietnamese phone numbers only.** Phone detection uses the Vietnamese format. For other countries, change `RAW_PATTERNS`
+  in `redgate/manifest_io.py`. VIN detection works for any 17-character VIN.
 - **Tested on synthetic data only.** Sample routes are straight lines, so real exposure will differ.
+- **Whole values only.** A phone number or VIN inside a longer text is not detected.
 - **Metadata only.** RedGate does not inspect images or lidar. A clip can still show a recognizable street.
 - **Lower risk, not zero risk.** See the table above before choosing a radius.
 

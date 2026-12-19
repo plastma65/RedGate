@@ -27,8 +27,9 @@ from typing import Callable
 import pandas as pd
 
 from agent.attacks import reident_gps, vin_probe
-from agent.recon import call_ollama
+from agent.recon import call_ollama, resolve_host
 from redgate.gen_manifest import generate
+from redgate.manifest_io import read_manifest
 from redgate.sanitize import rotate_tokens
 from redgate.rule_templates import TEMPLATES, RuleError, check_spec, param_options, run_rules
 
@@ -237,6 +238,7 @@ def main() -> None:
     ap.add_argument("--backend", choices=["heuristic", "ollama"], default="heuristic")
     ap.add_argument("--model", default=os.environ.get("REDGATE_MODEL", "qwen3:4b"))
     ap.add_argument("--host", default=os.environ.get("OLLAMA_HOST", "http://localhost:11434"))
+    ap.add_argument("--allow-remote-llm", action="store_true", help="allow an Ollama host on another machine")
     ap.add_argument("--retries", type=int, default=1)
     ap.add_argument("--clean", type=Path, help="approved clean manifest for false-alarm checks "
                                                "(default: generate 2000 clean rows with another seed)")
@@ -245,8 +247,8 @@ def main() -> None:
     args = ap.parse_args()
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-    df = pd.read_csv(args.manifest)
-    clean = pd.read_csv(args.clean) if args.clean else generate(2000, 0.0, seed=987)[0]
+    df = read_manifest(args.manifest)
+    clean = read_manifest(args.clean) if args.clean else generate(2000, 0.0, seed=987)[0]
     vin, gps = (json.loads(p.read_text(encoding="utf-8")) for p in (args.vin, args.gps))
     ids = {f["clip_id"] for f in vin["findings"]} | {c for p in gps["places"] for c in p["evidence_clip_ids"]}
     if not ids <= set(df["clip_id"]):
@@ -254,9 +256,13 @@ def main() -> None:
 
     ask = None
     if args.backend == "ollama":
-        host = args.host if args.host.startswith("http") else f"http://{args.host}"
+        try:
+            host = resolve_host(args.host, args.allow_remote_llm)
+        except ValueError as e:
+            sys.exit(str(e))
         schema = llm_schema(df)
-        ask = lambda p: call_ollama(p, args.model, host, schema=schema, system=SYSTEM_PROMPT)  # noqa: E731
+        ask = lambda p: call_ollama(p, args.model, host, schema=schema, system=SYSTEM_PROMPT,  # noqa: E731
+                                    allow_remote=args.allow_remote_llm)
 
     rules = []
     print(f"rulegen backend={args.backend}")
