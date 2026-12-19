@@ -24,7 +24,7 @@ attacks again to measure what still leaks.
 | Question | Result on the sample data (5,000 clips, 20 vehicles) |
 |---|---|
 | Can an attacker find drivers' homes? | Yes, 20 of 20 |
-| Are there raw VINs or phone numbers? | 93 rows |
+| Are there raw vehicle identification numbers (VINs) or phone numbers? | 93 rows |
 | Can the "anonymous" tokens be reversed? | Yes, they are unsalted hashes |
 | Is blocking bad rows enough? | No, the homes are still exposed |
 
@@ -32,7 +32,7 @@ See the full [sample pentest report](docs/pentest_report.md).
 
 ## Quick start
 
-Requires Python 3.11 or newer. Everything runs offline on your machine.
+Requires Python 3.11 or newer (3.13 recommended). Everything runs offline on your machine.
 
 ```bash
 git clone https://github.com/plastma65/RedGate.git
@@ -175,6 +175,16 @@ tests/     run with: pytest -q
 - One installable command: `redgate scan`, `redgate release`
 - Evaluation on public driving datasets such as nuScenes
 - More attacks and Great Expectations export
+
+## Feedback
+
+Using RedGate? We would like to hear how it went.
+
+- Questions, ideas and experiences: [Discussions](https://github.com/plastma65/RedGate/discussions)
+- Bugs or missed leaks: [Issues](https://github.com/plastma65/RedGate/issues)
+- Security problems: [report privately](https://github.com/plastma65/RedGate/security/advisories/new)
+
+Never post real VINs, phone numbers, locations, manifests or keys.
 
 ## License
 
