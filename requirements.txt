@@ -1,4 +1,4 @@
 pandas>=2.2
 pandera>=0.24
-pytest>=8
+pytest>=9.0.3
 # optional: a local Ollama server for --backend ollama (no Python package needed)
