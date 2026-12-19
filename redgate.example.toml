@@ -1,0 +1,35 @@
+# Adapts RedGate to your own manifest. Copy this file, edit it and pass it with --config to every command.
+# Keep only what differs from the sample manifest; every line is optional.
+
+[columns]
+# RedGate name = "the name in your file"
+clip_id = "recording_id"
+trip_id = "drive_id"
+vehicle_token = "car"
+driver_token = "driver"
+captured_at = "recorded_at"         # text starting with YYYY-MM-DD
+trip_offset_s = "seconds_in_drive"  # seconds since the start of the trip
+trip_duration_s = "drive_seconds"
+lat = "gps_lat"
+lon = "gps_lon"
+storage_uri = "file"
+
+[manifest]
+# Columns your file does not have. The rules that need them are skipped, and RedGate says so.
+# clip_id, trip_id, vehicle_token, lat and lon are always required.
+missing_columns = ["checksum", "schema_version"]
+# Columns you reviewed and want to keep in the file. They are never written to a release.
+extra_columns = ["weather"]
+# Rules to turn off, for example ["checksum_mismatch"] if you compute checksums differently.
+skip_rules = []
+
+[policy]
+token_pattern = "(car|drv)-[0-9a-f]{12}"   # what a valid pseudonymous token looks like
+gps_decimals = 3                           # 3 decimals = about 100 m
+trip_edge_cut_s = 120                      # seconds that must be trimmed at both trip ends
+min_anonymization_version = 3
+consent_prefix = "consent-"
+purposes = ["training"]
+storage_prefix = "gs://fleet-internal/"
+allowed_regions = ["europe-west3"]
+# schema_versions = ["1.2.0"]

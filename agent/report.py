@@ -20,9 +20,10 @@ import pandas as pd
 
 from agent.recon import classify_heuristic
 from agent.rulegen import collect_findings
-from redgate.manifest_io import read_manifest
+from redgate.config import DEFAULT, Config, add_config_argument
+from redgate.manifest_io import open_manifest
 from redgate.rule_templates import run_rules
-from redgate.validate import run as run_manual_rules
+from redgate.validate import run_frame as run_manual_rules
 
 SEVERITY = {"high": "High", "medium": "Medium"}
 ORDER = list(SEVERITY)
@@ -150,13 +151,14 @@ def table(head: list[str], rows: list[list]) -> str:
 
 
 def render(df: pd.DataFrame, vin: dict, gps: dict, rules: dict, manual: pd.DataFrame,
-           source: str, sha256: str, today: date, sweep: dict | None = None) -> str:
+           source: str, sha256: str, today: date, sweep: dict | None = None,
+           config: Config = DEFAULT, synthetic: bool = False) -> str:
     fs, rr = build_findings(df, vin, gps, rules), rules["residual_risk"]
     n, b, g, t = rr["vehicles"], rr["before"], rr["after_gate"], rr["after_gate_and_token_rotation"]
     count = {s: sum(f["severity"] == s for f in fs) for s in SEVERITY}
     out = [
         "# Pentest report: autonomous-vehicle data manifest (RedGate)",
-        f"{today.isoformat()}. **Synthetic data**, not from any manufacturer.",
+        f"{today.isoformat()}." + (" **Synthetic data**, not from any manufacturer." if synthetic else ""),
         "## 1. Summary",
         f"With read access to the manifest alone ({len(df):,} clips, {n} vehicles), an attacker finds the homes of "
         f"**{b['homes_by_token_linking']}/{n} vehicles** and {b['raw_identifiers']} rows with raw VINs or phone numbers.",
@@ -174,8 +176,11 @@ def render(df: pd.DataFrame, vin: dict, gps: dict, rules: dict, manual: pd.DataF
         f"- A home counts as exposed when a located place is within {gps['radius_m']:.0f} m of it.\n"
         "- **High**: leaks from values written in the manifest, needing only simple matching. "
         "**Medium**: requires extrapolating positions that are not in the manifest.",
-        "Sensitive columns (heuristic classification):",
     ]
+    if config.columns:
+        out.append("Column names (this report uses the RedGate names):")
+        out.append(table(["RedGate", "In the file"], [[f"`{k}`", f"`{v}`"] for k, v in config.columns.items()]))
+    out.append("Sensitive columns (heuristic classification):")
     cats: dict[str, list[str]] = {}
     for c in classify_heuristic(df):
         cats.setdefault(c["category"], []).append(f"`{c['column']}`")
@@ -194,8 +199,12 @@ def render(df: pd.DataFrame, vin: dict, gps: dict, rules: dict, manual: pd.DataF
         if r:
             params = ", ".join(f"{k}={v}" for k, v in r["params"].items())
             v = r["verified"]
-            note = (f"{v['clean_rows_flagged']} false alarms on clean data" if r["level"] == "gate"
-                    else "warns only, blocks nothing")
+            if r["level"] != "gate":
+                note = "warns only, blocks nothing"
+            elif v["clean_rows_flagged"] is None:
+                note = "not tested on clean data, which lacks this column"
+            else:
+                note = f"{v['clean_rows_flagged']} false alarms on clean data"
             lines.append(f"- **Rule:** `{r['template']}({params})`, catches {v['flagged_rows']} rows, {note}.")
         out.append("\n".join(lines))
 
@@ -232,6 +241,9 @@ def render(df: pd.DataFrame, vin: dict, gps: dict, rules: dict, manual: pd.DataF
                 table(["Rule", "Clips"], [[f"`{k}`", v] for k, v in rest.items()])]
     else:
         out.append("No other violations.")
+    if config.unchecked_rules():
+        out.append("**Not checked**, because the configuration turned these rules off or declared their columns "
+                   "missing: " + ", ".join(f"`{r}`" for r in config.unchecked_rules()) + ".")
 
     todo = {BLOCKED: "Enable the rules at the ingestion gate and fix the source",
             FIX_PIPELINE: "Change how tokens are created",
@@ -241,9 +253,9 @@ def render(df: pd.DataFrame, vin: dict, gps: dict, rules: dict, manual: pd.DataF
             "\n".join(f"{i}. {a} ({', '.join(ids)})." for i, (a, ids) in
                       enumerate([s for s in steps if s[1]], 1)),
             "## 7. Limitations",
-            "- The data is synthetic and routes are straight lines, so home exposure is higher than in reality. "
-            "Measure again on real driving data before basing decisions on these numbers.\n"
-            "- Only 2 attack scenarios, on metadata. Image/lidar content, bucket permissions and APIs were not tested.\n"
+            ("- The data is synthetic and routes are straight lines, so home exposure is higher than in reality. "
+             "Measure again on real driving data before basing decisions on these numbers.\n" if synthetic else "")
+            + "- Only 2 attack scenarios, on metadata. Image/lidar content, bucket permissions and APIs were not tested.\n"
             f"- \"{BLOCKED}\" means the rule was verified on test data, not that it is deployed."]
     return "\n\n".join(out) + "\n"
 
@@ -257,18 +269,20 @@ def main() -> None:
     ap.add_argument("--sweep", type=Path, default=Path("docs/privacy_sweep.json"),
                     help="agent.privacy_sweep results (section skipped if missing)")
     ap.add_argument("--out", type=Path, default=Path("docs/pentest_report.md"))
+    ap.add_argument("--synthetic", action="store_true", help="state in the report that the data is synthetic")
+    add_config_argument(ap)
     args = ap.parse_args()
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-    df = read_manifest(args.manifest)
+    df, config = open_manifest(args, ["clip_id", "trip_id", "vehicle_token"])
     vin, gps, rules = load(args.vin), load(args.gps), load(args.rules)
     try:
         check_fresh(df, vin, gps, rules)
     except ValueError as e:
         sys.exit(f"Stale results: {e}. Rerun both attacks and rulegen on this manifest.")
-    text = render(df, vin, gps, rules, run_manual_rules(args.manifest), args.manifest.as_posix(),
+    text = render(df, vin, gps, rules, run_manual_rules(df, config), args.manifest.as_posix(),
                   hashlib.sha256(args.manifest.read_bytes()).hexdigest(), date.today(),
-                  load(args.sweep) if args.sweep.exists() else None)
+                  load(args.sweep) if args.sweep.exists() else None, config, args.synthetic)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(text, encoding="utf-8")
     print(f"Report written -> {args.out}")

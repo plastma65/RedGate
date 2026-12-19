@@ -29,7 +29,8 @@ import pandas as pd
 from agent.attacks import reident_gps, vin_probe
 from agent.recon import call_ollama, resolve_host
 from redgate.gen_manifest import generate
-from redgate.manifest_io import read_manifest
+from redgate.config import add_config_argument
+from redgate.manifest_io import open_manifest, read_manifest
 from redgate.sanitize import rotate_tokens
 from redgate.rule_templates import TEMPLATES, RuleError, check_spec, param_options, run_rules
 
@@ -39,6 +40,7 @@ SYSTEM_PROMPT = (
     "stops it and fill in its parameters from the facts given. Answer only with JSON."
 )
 HIT_M = 300
+USUAL_COLUMN = {"vin": "vehicle_token", "phone": "driver_token"}
 
 
 # ---------------------------------------------------------------- attack report -> finding
@@ -54,7 +56,9 @@ def collect_findings(df: pd.DataFrame, vin: dict, gps: dict) -> list[dict]:
         s = schemes.get(col)
         fmt = f"Normal values are '{s['prefix']}' + {s['hex_len']} hex characters." if s else ""
         out.append({
-            "name": vin_probe.KIND_TO_VULN[kind], "type": "raw_identifier", "severity": "high",
+            # one name per column, so findings of the same kind stay apart
+            "name": vin_probe.KIND_TO_VULN[kind] + ("" if col == USUAL_COLUMN[kind] else f"_{col}"),
+            "type": "raw_identifier", "severity": "high",
             "facts": {"column": col, "kind": kind, "token": s}, "evidence": ids,
             "summary": f"{len(ids)} rows of column '{col}' contain a raw {kind} instead of a token. {fmt}",
         })
@@ -158,7 +162,9 @@ def verify(spec: dict, f: dict, df: pd.DataFrame, clean: pd.DataFrame) -> dict:
     missed = len(ev - flagged)
     if missed:
         raise RuleError(f"the rule misses {missed} of {len(ev)} evidence rows")
-    fp = len(run_rules(clean, rule, None))
+    column = spec["params"].get("column")
+    # the clean reference cannot test a column that only exists in this manifest
+    fp = len(run_rules(clean, rule, None)) if column is None or column in clean else None
     if want == "gate" and fp:
         raise RuleError(f"the rule wrongly rejects {fp} of {len(clean)} known-clean rows")
     return {"flagged_rows": len(flagged), "evidence_caught": f"{len(ev)}/{len(ev)}" if ev else None,
@@ -244,11 +250,13 @@ def main() -> None:
                                                "(default: generate 2000 clean rows with another seed)")
     ap.add_argument("--vehicles", type=Path, help="data/vehicles.csv: measure what still leaks after the rules")
     ap.add_argument("--out", type=Path, default=Path("rules/generated_rules.json"))
+    add_config_argument(ap)
     args = ap.parse_args()
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-    df = read_manifest(args.manifest)
-    clean = read_manifest(args.clean) if args.clean else generate(2000, 0.0, seed=987)[0]
+    df, config = open_manifest(args, ["clip_id", "trip_id", "vehicle_token", "trip_offset_s", "trip_duration_s",
+                                      "lat", "lon"])
+    clean = read_manifest(args.clean, config) if args.clean else generate(2000, 0.0, seed=987)[0]
     vin, gps = (json.loads(p.read_text(encoding="utf-8")) for p in (args.vin, args.gps))
     ids = {f["clip_id"] for f in vin["findings"]} | {c for p in gps["places"] for c in p["evidence_clip_ids"]}
     if not ids <= set(df["clip_id"]):
@@ -271,15 +279,16 @@ def main() -> None:
         rules.append(r)
         v = r["verified"]
         params = ", ".join(f"{k}={x}" for k, x in r["params"].items())
+        clean_flags = "?" if v["clean_rows_flagged"] is None else v["clean_rows_flagged"]
         print(f"  [{r['level']:<8}] {r['name']:<27} {r['template']}({params})  "
-              f"catches {v['flagged_rows']} rows, flags {v['clean_rows_flagged']} clean rows  <{r['source']}>", flush=True)
+              f"catches {v['flagged_rows']} rows, flags {clean_flags} clean rows  <{r['source']}>", flush=True)
         for x in r.get("rejected", []):
             print(f"             LLM answer rejected: {x['error']}")
 
     result = {"source": args.manifest.as_posix(), "backend": args.backend,
               "model": args.model if ask else None, "rules": rules}
     if args.vehicles:
-        result["residual_risk"] = residual_risk(df, rules, pd.read_csv(args.vehicles))
+        result["residual_risk"] = residual_risk(df, rules, pd.read_csv(args.vehicles, dtype={"vehicle_token": str}))
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"{len(rules)} rules -> {args.out}")

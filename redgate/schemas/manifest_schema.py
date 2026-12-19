@@ -10,22 +10,9 @@ import re
 from datetime import date
 
 import pandas as pd
-import pandera.pandas as pa
 from pandera.pandas import Check, Column, DataFrameSchema
 
-ALLOWED_REGIONS = ["ap-southeast-1-vn", "vn-hanoi-1"]
-INTERNAL_BUCKET = "s3://av-ingest-internal/"
-MIN_ANON_VERSION = 3
-GPS_DECIMALS = 3
-TRIP_EDGE_CUT_S = 120
-KNOWN_SCHEMA_VERSIONS = ["1.1.0", "1.2.0"]
-TOKEN_RE = r"^tok_[0-9a-f]{16}$"
-VIN_RE = re.compile(r"^[A-HJ-NPR-Z0-9]{17}$")
-
-
-def _max_decimals(s: pd.Series) -> pd.Series:
-    """True if the number of decimals is <= GPS_DECIMALS."""
-    return (s.round(GPS_DECIMALS) - s).abs() < 1e-9
+from redgate.config import DEFAULT, Config
 
 
 def _checksum_ok(df: pd.DataFrame) -> pd.Series:
@@ -43,45 +30,55 @@ def _retention_ok(s: pd.Series) -> pd.Series:
     return d.notna() & (d > date.today())
 
 
-def _trip_edge_ok(df: pd.DataFrame) -> pd.Series:
-    return (df["trip_offset_s"] >= TRIP_EDGE_CUT_S) & (
-        df["trip_offset_s"] <= df["trip_duration_s"] - TRIP_EDGE_CUT_S
-    )
-
-
-def rule(name: str, fn) -> Check:
+def _element(name: str, fn) -> Check:
     """Element-wise check named after the vulnerability (built-in checks ignore name)."""
     return Check(fn, element_wise=True, name=name, ignore_na=True)
 
 
-manifest_schema = DataFrameSchema(
-    columns={
+def build_manifest_schema(config: Config = DEFAULT) -> DataFrameSchema:
+    """Schema for the given policy, without the columns declared missing and the rules turned off."""
+    p, off = config.policy, set(config.unchecked_rules())
+    token = re.compile(p.token_pattern)
+
+    def max_decimals(s: pd.Series) -> pd.Series:
+        return (s.round(p.gps_decimals) - s).abs() < 1e-9
+
+    def trip_edge_ok(df: pd.DataFrame) -> pd.Series:
+        return (df["trip_offset_s"] >= p.trip_edge_cut_s) & (
+            df["trip_offset_s"] <= df["trip_duration_s"] - p.trip_edge_cut_s)
+
+    def rule(check: Check) -> list[Check]:
+        return [] if check.name in off else [check]
+
+    columns = {
         "clip_id": Column(str, unique=True),
         "trip_id": Column(str),
-        "vehicle_token": Column(str, rule("raw_vin", lambda v: bool(re.match(TOKEN_RE, v)))),
-        "driver_token": Column(str, rule("raw_driver_id", lambda v: bool(re.match(TOKEN_RE, v)))),
+        "vehicle_token": Column(str, rule(_element("raw_vin", lambda v: bool(token.fullmatch(v))))),
+        "driver_token": Column(str, rule(_element("raw_driver_id", lambda v: bool(token.fullmatch(v))))),
         "model": Column(str),
         "sensor": Column(str),
         "captured_at": Column(str),
         "trip_offset_s": Column(int),
         "trip_duration_s": Column(int),
-        "lat": Column(float, Check(_max_decimals, name="gps_high_precision")),
-        "lon": Column(float, Check(_max_decimals, name="gps_high_precision")),
-        "blurred": Column(bool, rule("not_blurred", lambda v: v is True or v == True)),
-        "anonymization_version": Column(int, rule("old_anon_version", lambda v: v >= MIN_ANON_VERSION)),
-        "consent_id": Column(str, rule("missing_consent", lambda v: v.startswith("cst_")), nullable=True),
-        "purpose": Column(str, Check.isin(["adas_training", "perception_eval"])),
-        "retention_until": Column(str, Check(_retention_ok, name="bad_retention"), nullable=True),
-        "storage_uri": Column(str, rule("public_bucket", lambda v: v.startswith(INTERNAL_BUCKET))),
-        "storage_region": Column(str, rule("region_not_allowed", lambda v: v in ALLOWED_REGIONS)),
-        "schema_version": Column(str, rule("unknown_schema_version", lambda v: v in KNOWN_SCHEMA_VERSIONS)),
+        "lat": Column(float, rule(Check(max_decimals, name="gps_high_precision"))),
+        "lon": Column(float, rule(Check(max_decimals, name="gps_high_precision"))),
+        "blurred": Column(bool, rule(_element("not_blurred", bool))),
+        "anonymization_version": Column(int, rule(_element(
+            "old_anon_version", lambda v: v >= p.min_anonymization_version))),
+        "consent_id": Column(str, rule(_element("missing_consent", lambda v: v.startswith(p.consent_prefix))),
+                             nullable=True),
+        "purpose": Column(str, Check.isin(list(p.purposes))),
+        "retention_until": Column(str, rule(Check(_retention_ok, name="bad_retention")), nullable=True),
+        "storage_uri": Column(str, rule(_element("public_bucket", lambda v: v.startswith(p.storage_prefix)))),
+        "storage_region": Column(str, rule(_element("region_not_allowed", lambda v: v in p.allowed_regions))),
+        "schema_version": Column(str, rule(_element("unknown_schema_version", lambda v: v in p.schema_versions))),
         "size_bytes": Column(int, Check.gt(0)),
         "checksum": Column(str),
-    },
-    checks=[
-        Check(_checksum_ok, name="checksum_mismatch"),
-        Check(_trip_edge_ok, name="trip_edge_not_trimmed"),
-    ],
-    coerce=True,
-    strict=True,
-)
+    }
+    return DataFrameSchema(
+        columns={k: v for k, v in columns.items() if k not in config.missing},
+        checks=rule(Check(_checksum_ok, name="checksum_mismatch"))
+        + rule(Check(trip_edge_ok, name="trip_edge_not_trimmed")),
+        coerce=True,
+        strict=True,
+    )

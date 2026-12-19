@@ -56,7 +56,7 @@ python -m agent.attacks.reident_gps data/manifest.csv --vehicles data/vehicles.c
 python -m agent.rulegen data/manifest.csv --vehicles data/vehicles.csv
 
 # 4. Write the report to docs/pentest_report.md
-python -m agent.report data/manifest.csv
+python -m agent.report data/manifest.csv --synthetic
 ```
 
 ### Create a safer release
@@ -77,9 +77,83 @@ python -m redgate.sanitize data/manifest.csv --places data/vehicles.csv --rules 
 `--places` is an internal CSV with the columns `vehicle_token, lat, lon`, one sensitive place per row. Never publish
 this file or the key.
 
-A release contains only the approved columns listed in `redgate/schemas/manifest_schema.py`; every other column is
+A release contains only the approved columns listed in `redgate/config.py`; every other column is
 removed. Rows that break any handwritten or generated rule, or that hold a raw VIN or phone number, are blocked. If the
 file is malformed, nothing is released.
+
+## Use your own data
+
+RedGate reads one CSV file with one row per clip. This is how its columns relate:
+
+```mermaid
+erDiagram
+    VEHICLE ||--o{ TRIP : makes
+    VEHICLE ||--o{ PLACE : "is kept private near"
+    TRIP ||--o{ CLIP : contains
+    VEHICLE {
+        text vehicle_token PK "required"
+        text driver_token
+        text model
+    }
+    TRIP {
+        text trip_id PK "required"
+        int trip_duration_s "needed by the GPS attack"
+    }
+    CLIP {
+        text clip_id PK "required"
+        float lat "required"
+        float lon "required"
+        int trip_offset_s "needed by the GPS attack"
+        text captured_at "YYYY-MM-DD first"
+        text sensor
+        bool blurred
+        int anonymization_version
+        text consent_id
+        text purpose
+        date retention_until
+        text storage_uri
+        text storage_region
+        text schema_version
+        int size_bytes
+        text checksum
+    }
+    PLACE {
+        text vehicle_token FK "separate internal file"
+        float lat
+        float lon
+    }
+```
+
+If your names, columns or policies differ, describe them once:
+
+1. Copy [`redgate.example.toml`](redgate.example.toml) to `redgate.toml` and edit it:
+
+   ```toml
+   [columns]
+   vehicle_token = "car"       # RedGate name = "the name in your file"
+   lat = "gps_lat"
+   lon = "gps_lon"
+
+   [manifest]
+   missing_columns = ["checksum"]
+   extra_columns = ["weather"]
+
+   [policy]
+   token_pattern = "car-[0-9a-f]{12}"
+   allowed_regions = ["europe-west3"]
+   ```
+
+2. Check that it fits your file. RedGate lists every column that is missing or unexpected:
+
+   ```bash
+   python -m redgate.validate my_manifest.csv --config redgate.toml
+   ```
+
+3. Add `--config redgate.toml` to `vin_probe`, `reident_gps`, `rulegen`, `report` and `sanitize`.
+
+Rules that depend on a missing column are skipped, and both the tools and the report say which ones. A release uses your
+own column names and never contains `extra_columns`. If `clip_id`, `trip_id` or another column spells out the vehicle,
+driver or consent id, RedGate replaces or empties it and tells you.
 
 ## How it works
 
@@ -148,8 +222,8 @@ below).
 
 ## Limitations
 
-- **Fixed column names.** RedGate currently expects the columns of the sample manifest. Rename yours to match; a
-  configuration file is planned.
+- **The report needs known homes.** `rulegen --vehicles` measures exposure against a list of real homes and workplaces,
+  like the generated `data/vehicles.csv`. The attacks, `validate` and `sanitize` work without it.
 - **Vietnamese phone numbers only.** Phone detection uses the Vietnamese format. For other countries, change `RAW_PATTERNS`
   in `redgate/manifest_io.py`. VIN detection works for any 17-character VIN.
 - **Tested on synthetic data only.** Sample routes are straight lines, so real exposure will differ.
@@ -171,7 +245,6 @@ tests/     run with: pytest -q
 
 ## Roadmap
 
-- Configurable column names and policies
 - One installable command: `redgate scan`, `redgate release`
 - Evaluation on public driving datasets such as nuScenes
 - More attacks and Great Expectations export

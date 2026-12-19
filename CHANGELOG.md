@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Use your own manifest: describe column names, absent columns and policy in a TOML file and pass `--config`.
+- Safer releases: ids that reveal the trip or vehicle are replaced, columns that spell out an id are emptied, and
+  hidden clips keep a date only if it is in ISO format.
+- The report says that data is synthetic only with `--synthetic`.
+
 ## v0.1.0
 
 First public release of RedGate: find and block privacy leaks in vehicle data before you store or share it.

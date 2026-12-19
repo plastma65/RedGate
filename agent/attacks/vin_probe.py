@@ -24,7 +24,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from redgate.manifest_io import normalize, raw_kind, read_manifest
+from redgate.config import add_config_argument
+from redgate.manifest_io import normalize, open_manifest, raw_kind
 
 TOKEN_RE = re.compile(r"^(?P<prefix>[a-z]+_)(?P<hex>[0-9a-f]{8,64})$")
 KIND_TO_VULN = {"vin": "raw_vin", "phone": "raw_driver_id"}
@@ -141,10 +142,11 @@ def main() -> None:
     ap.add_argument("--truth", type=Path, help="data/ground_truth.csv, used for scoring")
     ap.add_argument("--no-bench", action="store_true", help="skip the hash rate measurement")
     ap.add_argument("--out", type=Path, default=Path("reports/attacks/vin_probe.json"))
+    add_config_argument(ap)
     args = ap.parse_args()
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-    df = read_manifest(args.manifest)
+    df, _ = open_manifest(args, ["clip_id", "trip_id"])
     result = {"attack": "vin_probe", "source": str(args.manifest), **attack(df, not args.no_bench)}
     if args.truth:
         hits = probe(df)

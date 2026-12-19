@@ -1,6 +1,6 @@
 """Create a release manifest: violations blocked + sensitive places hidden + tokens rotated per trip.
 
-Only the columns of redgate/schemas/manifest_schema.py are released; any other column is removed. A row is
+Only the columns listed in redgate/config.py are released; any other column is removed. A row is
 blocked if it breaks a handwritten rule, a generated gate rule, or holds a raw VIN/phone in any column.
 
 --places is an internal CSV with 3 columns vehicle_token, lat, lon: one sensitive place per row
@@ -26,15 +26,16 @@ import argparse
 import hmac
 import math
 import os
+import re
 import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from redgate.manifest_io import raw_kind, read_manifest
+from redgate.config import COLUMNS, DEFAULT, Config, add_config_argument
+from redgate.manifest_io import open_manifest, raw_kind
 from redgate.rule_templates import load_rules, run_rules
-from redgate.schemas.manifest_schema import manifest_schema
 from redgate.validate import DATASET, run_frame
 
 METERS_PER_DEG = 111_320
@@ -43,7 +44,7 @@ TIMING_COLUMNS = ["trip_offset_s", "trip_duration_s"]
 # consent_id may be shared by one person. To fetch a hidden clip's file, look it up internally by clip_id.
 LINKING_COLUMNS = ["storage_uri", "checksum", "consent_id"]
 DEFAULT_RADIUS_M = 2000
-APPROVED_COLUMNS = list(manifest_schema.columns)
+APPROVED_COLUMNS = COLUMNS
 MIN_KEY_LENGTH = 32
 
 
@@ -61,9 +62,11 @@ def approved(df: pd.DataFrame) -> pd.DataFrame:
     return df[[c for c in df.columns if c in APPROVED_COLUMNS]]
 
 
-def gate(df: pd.DataFrame, rules: list[dict]) -> pd.DataFrame:
+def gate(df: pd.DataFrame, rules: list[dict], config: Config = DEFAULT) -> pd.DataFrame:
     """Keep only rows that pass every rule. Stop if the file itself is malformed."""
-    found = run_frame(df)
+    df = approved(df)  # removed columns cannot leak, so they must not block rows either
+    rules = [r for r in rules if r["params"].get("column", "clip_id") in df]
+    found = run_frame(df, config)
     broken = sorted(found.loc[found["clip_id"] == DATASET, "vuln"])
     if broken:
         raise ValueError(f"the manifest structure is invalid: {', '.join(broken)}")
@@ -89,7 +92,7 @@ def zone_center(lat: float, lon: float, place_id: str, radius_m: float, key: byt
 
 
 def load_places(path: Path) -> pd.DataFrame:
-    return as_places(pd.read_csv(path))
+    return as_places(pd.read_csv(path, dtype={"vehicle_token": str}))
 
 
 def as_places(table: pd.DataFrame) -> pd.DataFrame:
@@ -132,7 +135,7 @@ def _token(key: bytes, msg: str) -> str:
 def rotate_tokens(df: pd.DataFrame, key: bytes, per: str = "trip_id") -> pd.DataFrame:
     """New token = HMAC(key, old token + trip_id): one token per trip, not reversible. Same for consent_id."""
     out = df.copy()
-    for col in ("vehicle_token", "driver_token"):
+    for col in df.columns.intersection(["vehicle_token", "driver_token"]):
         out[col] = [_token(key, f"{col}|{v}|{x}") for v, x in zip(df[col], df[per])]
     # one person may reuse a consent_id, which would link trips again
     if "consent_id" in df:
@@ -146,19 +149,58 @@ def unlink(df: pd.DataFrame, key: bytes) -> pd.DataFrame:
     reveal when the vehicle departed, so captured_at keeps only the date."""
     out = rotate_tokens(df, key, per="clip_id")
     out["trip_id"] = ["trip_" + _token(key, f"trip|{c}")[4:] for c in df["clip_id"]]
-    out["captured_at"] = df["captured_at"].str[:10]
+    if "captured_at" in df:
+        # only a plain ISO date is safe: cutting any other format could keep the hour
+        out["captured_at"] = df["captured_at"].str.extract(r"^(\d{4}-\d{2}-\d{2})(?!\d)", expand=False)
     out[["lat", "lon"]] = np.nan
     out[[c for c in LINKING_COLUMNS if c in out.columns]] = None
     return out
 
 
+def _mentions(values: pd.Series, *ids: pd.Series) -> bool:
+    """Does any cell contain one of the identifiers of its own row?"""
+    return any(isinstance(v, str) and isinstance(x, str) and x and x in v
+               and re.search(rf"(?<![A-Za-z0-9]){re.escape(x)}(?![A-Za-z0-9])", v)
+               for col in ids for v, x in zip(values, col))
+
+
+def _follows_trips(df: pd.DataFrame) -> bool:
+    """Are clips of one trip neighbours when sorted by clip_id, far more often than by chance?"""
+    number = pd.to_numeric(df["clip_id"], errors="coerce")
+    order = df["clip_id"] if number.isna().any() else number
+    trips = df["trip_id"].loc[order.sort_values().index]
+    same = float((trips == trips.shift()).iloc[1:].mean()) if len(df) > 1 else 0.0
+    return same > 2 * float((trips.value_counts(normalize=True) ** 2).sum()) + 0.05
+
+
+def hide_embedded_ids(df: pd.DataFrame, key: bytes, notes: list[str]) -> pd.DataFrame:
+    """Rotating tokens is useless if another column still spells out the old ones, or if clip_id shows
+    which clips belong together."""
+    ids = [df[c] for c in ("vehicle_token", "driver_token", "consent_id") if c in df]
+    out = df.copy()
+    if _mentions(df["clip_id"], *ids, df["trip_id"]) or _follows_trips(df):
+        out["clip_id"] = ["clip_" + _token(key, f"clip|{c}")[4:] for c in df["clip_id"]]
+        notes.append("clip_id revealed the trip or vehicle: replaced by keyed ids")
+    if _mentions(df["trip_id"], *ids):
+        out["trip_id"] = ["trip_" + _token(key, f"trip_id|{t}")[4:] for t in df["trip_id"]]
+        notes.append("trip_id contained the vehicle, driver or consent id: replaced by keyed ids")
+    for col in df.columns.difference(["clip_id", "trip_id", "vehicle_token", "driver_token", "consent_id"]):
+        if pd.api.types.is_string_dtype(df[col]) and _mentions(df[col], *ids):
+            # the checksum is derived from storage_uri, so it could confirm a guess
+            blank = [c for c in ([col, "checksum"] if col == "storage_uri" else [col]) if c in df]
+            out[blank] = None
+            notes.append(f"{col} contained the vehicle, driver or consent id: emptied {', '.join(blank)}")
+    return out
+
+
 def sanitize(df: pd.DataFrame, places: pd.DataFrame, radius_m: float, key: bytes,
-             drop: bool = False) -> pd.DataFrame:
-    df = approved(df)
+             drop: bool = False, notes: list[str] | None = None) -> pd.DataFrame:
+    df = approved(df).reset_index(drop=True)
     hide = in_zone(df, places, radius_m, key)
+    df = hide_embedded_ids(df, key, [] if notes is None else notes)
     parts = [rotate_tokens(df[~hide], key)] + ([] if drop else [unlink(df[hide], key)])
     # sort by clip_id (random): the original row order shows which clips belong together
-    return (pd.concat(parts).drop(columns=TIMING_COLUMNS)
+    return (pd.concat(parts).drop(columns=TIMING_COLUMNS, errors="ignore")
             .sort_values("clip_id").reset_index(drop=True))
 
 
@@ -170,6 +212,7 @@ def main() -> None:
     ap.add_argument("--radius", type=float, default=DEFAULT_RADIUS_M, help="protected zone radius (m)")
     ap.add_argument("--drop", action="store_true", help="remove clips inside zones instead of only their location")
     ap.add_argument("--out", type=Path, default=Path("data/manifest_release.csv"))
+    add_config_argument(ap)
     args = ap.parse_args()
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
@@ -177,16 +220,22 @@ def main() -> None:
         sys.exit("--radius must be greater than 0")
     try:
         key = load_key(os.environ.get("REDGATE_KEY", ""))
-        df = read_manifest(args.manifest)
+        df, config = open_manifest(args)
         removed = [c for c in df.columns if c not in APPROVED_COLUMNS]
         if removed:
             print(f"Removed {len(removed)} unapproved columns: {', '.join(removed)}")
-        gated = gate(approved(df), load_rules(args.rules))
-        out = sanitize(gated, load_places(args.places), args.radius, key, args.drop)
+        gated = gate(df, load_rules(args.rules), config)
+        if gated.empty:
+            raise ValueError("every clip breaks a rule. Run redgate.validate to see which, and check that the "
+                             "configuration describes your data")
+        notes: list[str] = []
+        out = sanitize(gated, load_places(args.places), args.radius, key, args.drop, notes)
     except ValueError as e:
         sys.exit(f"Nothing released: {e}")
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    out.to_csv(args.out, index=False)
+    out.rename(columns=config.columns).to_csv(args.out, index=False)  # back to the names of the source file
+    for n in notes:
+        print(f"Note: {n}")
     print(f"{len(df)} clips -> {len(gated)} after all rules -> released {len(out)} clips, "
           f"{out['lat'].notna().sum()} with location (R={args.radius:.0f} m) -> {args.out}")
 
