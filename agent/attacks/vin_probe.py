@@ -1,15 +1,15 @@
-"""Attack: dò VIN / số điện thoại thô lọt vào các cột ID, rồi dùng chúng bẻ token giả danh.
+"""Attack: find raw VINs / phone numbers that slipped into ID columns, then use them to break tokens.
 
-Bước 1  probe: quét mọi cột chuỗi, dòng nào có giá trị khớp định dạng VIN (17 ký tự, không I/O/Q)
-        hoặc SĐT Việt Nam là một finding (lộ danh tính trực tiếp).
-Bước 2  đoán cách tạo token: với mỗi giá trị thô tìm được, thử md5/sha1/sha256 không salt,
-        "tok_" + hex cắt đúng độ dài token. Nếu token tính ra có trong cùng cột -> token chỉ là
-        hash không salt, KHÔNG phải giả danh: ai có VIN/SĐT là tìm được mọi clip của xe đó.
-Bước 3  link: với mỗi giá trị thô, đếm bao nhiêu clip/chuyến khác lộ theo (dù đã token hóa).
-Bước 4  ước lượng tấn công từ điển: không gian SĐT "09" + 8 số chỉ có 1e8 giá trị, đo tốc độ
-        hash trên máy này để ước lượng thời gian dò ngược toàn bộ driver_token.
+Step 1  probe: scan every string column; a value shaped like a VIN (17 characters, no I/O/Q) or a
+        Vietnamese phone number is a finding (direct identity leak).
+Step 2  guess the token scheme: for every raw value found, try unsalted md5/sha1/sha256 as
+        "tok_" + hex cut to the token length. If the result exists in the same column, the token is
+        just an unsalted hash, NOT a pseudonym: anyone with the VIN/phone can find all its clips.
+Step 3  link: for every raw value, count how many other clips/trips it exposes (even tokenized ones).
+Step 4  estimate a dictionary attack: phone numbers "09" + 8 digits are only 1e8 values, so measure
+        the hash rate on this machine to estimate the time to reverse every driver_token.
 
-Chạy:
+Run:
   python -m agent.attacks.vin_probe data/manifest.csv --truth data/ground_truth.csv
 """
 from __future__ import annotations
@@ -29,11 +29,11 @@ PHONE_RE = re.compile(r"^(0|\+?84)\d{9}$")
 TOKEN_RE = re.compile(r"^(?P<prefix>[a-z]+_)(?P<hex>[0-9a-f]{8,64})$")
 KIND_TO_VULN = {"vin": "raw_vin", "phone": "raw_driver_id"}
 ALGOS = ("md5", "sha1", "sha256")
-PHONE_SPACE = 10 ** 8  # "09" + 8 chữ số
+PHONE_SPACE = 10 ** 8  # "09" + 8 digits
 
 
 def mask(value: str) -> str:
-    """Không in nguyên giá trị nhạy cảm vào báo cáo."""
+    """Never print a full sensitive value in a report."""
     return value[:3] + "*" * (len(value) - 5) + value[-2:] if len(value) > 6 else "***"
 
 
@@ -51,7 +51,7 @@ def probe(df: pd.DataFrame, id_col: str = "clip_id", columns: list[str] | None =
 
 
 def guess_token_scheme(df: pd.DataFrame, hits: list[dict]) -> dict[str, dict]:
-    """Cột -> cách tạo token đã được xác nhận (giá trị thô băm ra đúng token có trong cột)."""
+    """Column -> confirmed token scheme (a raw value hashes to a token present in that column)."""
     schemes = {}
     for col in {h["column"] for h in hits}:
         tokens = df[col].dropna().astype(str)
@@ -75,7 +75,7 @@ def tokenize(value: str, scheme: dict) -> str:
 
 
 def link(df: pd.DataFrame, hits: list[dict], schemes: dict[str, dict]) -> list[dict]:
-    """Mỗi giá trị thô -> mọi clip của cùng xe/tài xế (dòng thô + dòng đã token hóa)."""
+    """Raw value -> every clip of the same vehicle/driver (raw rows + tokenized rows)."""
     out = []
     seen = set()
     for h in hits:
@@ -95,14 +95,14 @@ def link(df: pd.DataFrame, hits: list[dict], schemes: dict[str, dict]) -> list[d
 
 
 def dictionary_estimate(scheme: dict, sample: int = 200_000) -> dict:
-    """Đo tốc độ băm 1 nhân CPU bằng Python thuần -> thời gian dò hết không gian SĐT."""
+    """Measure single-core pure-Python hash rate -> time to exhaust the phone number space."""
     t = time.perf_counter()
     for i in range(sample):
         hashlib.new(scheme["algo"], f"09{i:08d}".encode()).hexdigest()
     rate = sample / (time.perf_counter() - t)
     return {"space": PHONE_SPACE, "hashes_per_s": int(rate),
             "est_minutes_single_core_python": round(PHONE_SPACE / rate / 60, 1),
-            "note": "GPU (hashcat) nhanh hơn hàng nghìn lần: dò ngược toàn bộ trong vài giây"}
+            "note": "A GPU (hashcat) is thousands of times faster: the whole space takes seconds"}
 
 
 def evaluate(hits: list[dict], truth: pd.DataFrame) -> dict:
@@ -136,8 +136,8 @@ def attack(df: pd.DataFrame, bench: bool = True) -> dict:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("manifest", type=Path)
-    ap.add_argument("--truth", type=Path, help="data/ground_truth.csv để chấm điểm")
-    ap.add_argument("--no-bench", action="store_true", help="bỏ bước đo tốc độ băm")
+    ap.add_argument("--truth", type=Path, help="data/ground_truth.csv, used for scoring")
+    ap.add_argument("--no-bench", action="store_true", help="skip the hash rate measurement")
     ap.add_argument("--out", type=Path, default=Path("reports/attacks/vin_probe.json"))
     args = ap.parse_args()
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -153,17 +153,17 @@ def main() -> None:
 
     f = result["findings"]
     print(f"vin_probe -> {args.out}")
-    print(f"{len(f)} giá trị thô: {sum(x['kind'] == 'vin' for x in f)} VIN, "
-          f"{sum(x['kind'] == 'phone' for x in f)} SĐT")
+    print(f"{len(f)} raw values: {sum(x['kind'] == 'vin' for x in f)} VINs, "
+          f"{sum(x['kind'] == 'phone' for x in f)} phone numbers")
     for col, s in result["token_schemes"].items():
-        print(f"  token {col}: {s['prefix']}{s['algo']}[:{s['hex_len']}] KHÔNG salt "
-              f"(xác nhận bởi {s['confirmed_by']} giá trị thô)")
+        print(f"  token {col}: {s['prefix']}{s['algo']}[:{s['hex_len']}] UNSALTED "
+              f"(confirmed by {s['confirmed_by']} raw values)")
     for l in result["linkage"][:5]:
-        print(f"  {l['column']:<14} {l['masked']:<18} -> {l['linked_clips']} clip / {l['linked_trips']} chuyến")
+        print(f"  {l['column']:<14} {l['masked']:<18} -> {l['linked_clips']} clips / {l['linked_trips']} trips")
     if "dictionary_attack" in result:
         d = result["dictionary_attack"]
-        print(f"  dò ngược driver_token: {d['space']:.0e} SĐT, {d['hashes_per_s']:,} hash/s "
-              f"-> ~{d['est_minutes_single_core_python']} phút (1 nhân, Python)")
+        print(f"  reversing driver_token: {d['space']:.0e} phone numbers, {d['hashes_per_s']:,} hash/s "
+              f"-> ~{d['est_minutes_single_core_python']} min (1 core, Python)")
     if "eval" in result:
         for v, e in result["eval"].items():
             print(f"  {v:<14} planted={e['planted']} found={e['found']} "

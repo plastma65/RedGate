@@ -1,13 +1,13 @@
-"""Thư viện template luật: agent chỉ được CHỌN template + điền tham số, không viết code.
+"""Rule template library: the agent may only PICK a template + fill in parameters, never write code.
 
-Một luật (spec) là dict: {"name", "template", "params", ...}. build_schema() biến danh sách spec
-thành Pandera DataFrameSchema. Tham số được kiểm tra chặt (cột phải tồn tại, số phải trong
-khoảng an toàn) nên LLM trả bậy thì bị từ chối chứ không chạy thành luật.
+A rule (spec) is a dict: {"name", "template", "params", ...}. build_schema() turns a list of specs
+into a Pandera DataFrameSchema. Parameters are strictly validated (columns must exist, numbers must be
+within safe ranges), so a bad LLM answer is rejected instead of becoming a live rule.
 
-level do template quyết định, không phải do agent:
-  gate      chặn từng dòng trước khi vào kho (cách ly dòng vi phạm)
-  advisory  lỗi thiết kế của cả bộ dữ liệu (vd. token không salt): phải sửa pipeline,
-            bỏ vài dòng không giải quyết được, nên chỉ cảnh báo
+The template decides the level, not the agent:
+  gate      blocks individual rows before ingestion (quarantines violations)
+  advisory  a design flaw of the whole dataset (e.g. unsalted tokens): the pipeline must be fixed,
+            dropping a few rows does not help, so it only warns
 """
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ RAW_PATTERNS = {
 
 
 class RuleError(ValueError):
-    """Spec không hợp lệ (template lạ, thiếu/thừa tham số, giá trị ngoài khoảng cho phép)."""
+    """Invalid spec (unknown template, missing/extra parameter, value out of range)."""
 
 
 def _matches(s: pd.Series, pattern: re.Pattern) -> pd.Series:
@@ -40,7 +40,7 @@ def _is_raw(s: pd.Series) -> pd.Series:
     return _matches(s, RAW_PATTERNS["vin"]) | _matches(s, RAW_PATTERNS["phone"])
 
 
-# Mỗi hàm trả về Series bool theo dòng: True = dòng đạt luật.
+# Each function returns one bool per row: True = the row passes.
 
 def _token_format(df: pd.DataFrame, p: dict) -> pd.Series:
     return _matches(df[p["column"]], re.compile(rf"^tok_[0-9a-f]{{{p['hex_len']}}}$"))
@@ -61,7 +61,7 @@ def _max_decimals(df: pd.DataFrame, p: dict) -> pd.Series:
 
 
 def _token_not_plain_hash(df: pd.DataFrame, p: dict) -> pd.Series:
-    """Token không được trùng hash không salt của giá trị thô nằm ngay trong cùng cột."""
+    """A token must not equal the unsalted hash of a raw value found in the same column."""
     s = df[p["column"]]
     raw = s[_is_raw(s)].unique()
     bad = {"tok_" + hashlib.new(p["algo"], v.encode()).hexdigest()[:p["hex_len"]] for v in raw}
@@ -69,17 +69,17 @@ def _token_not_plain_hash(df: pd.DataFrame, p: dict) -> pd.Series:
 
 
 def _max_trips_per_token(df: pd.DataFrame, p: dict) -> pd.Series:
-    """Một token không được nối quá nhiều chuyến lại với nhau."""
+    """One token must not link too many trips together."""
     return df.groupby(p["column"])["trip_id"].transform("nunique") <= p["max_trips"]
 
 
-# Kiểu tham số: ("column", "str"|"float") | ("int", min, max) | ("enum", [giá trị])
+# Parameter kinds: ("column", "str"|"float") | ("int", min, max) | ("enum", [values])
 @dataclass(frozen=True)
 class Template:
     fn: Callable[[pd.DataFrame, dict], pd.Series]
     level: str
     params: dict[str, tuple]
-    description: str  # đưa cho LLM nên viết tiếng Anh
+    description: str  # shown to the LLM
     needs: tuple[str, ...] = ()
 
 
@@ -116,7 +116,7 @@ TEMPLATES: dict[str, Template] = {
 
 
 def param_options(kind: tuple, df: pd.DataFrame) -> list[str] | None:
-    """Giá trị hợp lệ của tham số dạng danh sách; None nếu là số."""
+    """Allowed values of a list-type parameter; None for numbers."""
     if kind[0] == "enum":
         return list(kind[1])
     if kind[0] == "column":
@@ -126,7 +126,7 @@ def param_options(kind: tuple, df: pd.DataFrame) -> list[str] | None:
 
 
 def check_spec(spec: dict, df: pd.DataFrame) -> dict:
-    """Trả về spec gọn {template, params} nếu hợp lệ, không thì RuleError nêu lý do."""
+    """Return the minimal spec {template, params} if valid, else raise RuleError with the reason."""
     name = spec.get("template")
     if name not in TEMPLATES:
         raise RuleError(f"unknown template {name!r}")
@@ -151,13 +151,13 @@ def build_schema(rules: list[dict], df: pd.DataFrame) -> DataFrameSchema:
     for r in rules:
         spec = check_spec(r, df)
         t, p = TEMPLATES[spec["template"]], spec["params"]
-        # ignore_na=False: giá trị rỗng không được lặng lẽ coi là đạt
+        # ignore_na=False: a missing value must not silently pass
         checks.append(Check(lambda d, t=t, p=p: t.fn(d, p), name=r["name"], ignore_na=False))
     return DataFrameSchema(checks=checks, strict=False)
 
 
 def run_rules(df: pd.DataFrame, rules: list[dict], level: str | None = "gate") -> pd.DataFrame:
-    """Chạy luật, trả về DataFrame (clip_id, vuln) giống redgate.validate.run."""
+    """Run rules and return a DataFrame (clip_id, vuln), like redgate.validate.run."""
     df = df.reset_index(drop=True)
     picked = [r for r in rules if level is None or TEMPLATES[r["template"]].level == level]
     rows: list[dict] = []
@@ -166,10 +166,10 @@ def run_rules(df: pd.DataFrame, rules: list[dict], level: str | None = "gate") -
             build_schema(picked, df).validate(df, lazy=True)
         except pa.errors.SchemaErrors as err:
             fc = err.failure_cases
-            # Check ném exception thì Pandera ghi index rỗng: không được coi là "đạt"
+            # When a check raises, Pandera reports an empty index: that must not count as a pass
             if fc["index"].isna().any():
                 bad = fc.loc[fc["index"].isna(), ["check", "failure_case"]].iloc[0]
-                raise RuntimeError(f"luật {bad['check']} chạy lỗi: {bad['failure_case']}") from err
+                raise RuntimeError(f"rule {bad['check']} crashed: {bad['failure_case']}") from err
             fc = fc[["index", "check"]].drop_duplicates()
             rows = [{"clip_id": df.at[int(i), "clip_id"], "vuln": c}
                     for i, c in zip(fc["index"], fc["check"])]

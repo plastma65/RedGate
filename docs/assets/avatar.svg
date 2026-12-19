@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="RedGate">
+  <title>RedGate</title>
+  <rect width="512" height="512" rx="112" fill="#111827"/>
+  <g fill="none" stroke="#7F1D1D" stroke-width="18" stroke-linecap="round">
+    <path d="M196 170V410M256 150V410M316 170V410M140 236H372M140 300H372M140 364H372"/>
+  </g>
+  <path d="M124 418V234a132 132 0 0 1 264 0V418" fill="none" stroke="#EF4444" stroke-width="44" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M256 392c-44-58-72-92-72-132a72 72 0 0 1 144 0c0 40-28 74-72 132z" fill="#F9FAFB" stroke="#111827" stroke-width="20" stroke-linejoin="round" paint-order="stroke"/>
+  <path d="M236 258v-16a20 20 0 0 1 40 0v16" fill="none" stroke="#111827" stroke-width="11"/>
+  <rect x="226" y="256" width="60" height="46" rx="9" fill="#EF4444"/>
+</svg>

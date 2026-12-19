@@ -1,12 +1,15 @@
-# agent/ — tuần 2–3
+# agent/
 
-Chỗ để xây AI Agent. Gợi ý các module:
+The red-team side of RedGate. The loop is: recon -> attack -> rulegen -> attack again -> report.
 
-- [x] `recon.py` — đưa schema + 20 dòng mẫu cho LLM, yêu cầu trả JSON: cột nào là PII / quasi-identifier / vị trí, lý do.
-  *Mẹo kiểm thử:* đổi tên cột (`lat` -> `f_23`) xem LLM còn nhận ra không.
-- [x] `attacks/reident_gps.py` — gom clip theo `trip_id`, lấy điểm gần đầu/cuối chuyến, xem có cụm lặp lại (nhà/công ty) không.
-- [x] `attacks/vin_probe.py` — dò các cột ID có khớp định dạng VIN / số điện thoại không.
-- [x] `rulegen.py` — từ finding, cho LLM **chọn template luật** (không viết code tự do) + điền tham số -> sinh check Pandera/GX.
-- [x] `report.py` — xuất báo cáo pentest: finding, mức độ, bằng chứng, khắc phục.
+| Module | Purpose |
+|---|---|
+| `recon.py` | Classify sensitive columns (heuristic or local LLM). `--rename` hides column names to test whether it judges by values. |
+| `attacks/vin_probe.py` | Find raw VINs/phone numbers and reverse unsalted tokens. |
+| `attacks/reident_gps.py` | Locate homes and workplaces from trip ends. |
+| `rulegen.py` | Turn findings into verified rules and measure what still leaks. |
+| `privacy_sweep.py` | Compare protected-zone sizes against an informed attacker. |
+| `report.py` | Write the pentest report. |
 
-Vòng lặp: recon -> attack -> rulegen -> validate lại -> report.
+To add an attack, create `attacks/<name>.py` with `attack()`, `evaluate()` and `main()`, then map its findings in
+`rulegen.collect_findings()`.

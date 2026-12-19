@@ -1,127 +1,161 @@
-# RedGate — AI Red Team cho pipeline thu thập dữ liệu xe tự lái
+<p align="center">
+  <img src="docs/assets/banner.svg" alt="RedGate reads a vehicle data manifest, attacks it, blocks the leaks it finds, and releases safer data" width="100%">
+</p>
 
-Agent đóng vai kẻ tấn công đọc **manifest/metadata** để tìm đường làm lộ dữ liệu
-(vị trí nhà, danh tính chủ xe, bucket public...), rồi biến mỗi phát hiện thành
-luật **Pandera / Great Expectations** để chặn trước khi dữ liệu vào kho.
+# RedGate
 
-> Dữ liệu trong repo là **giả lập**, không phải dữ liệu thật của bất kỳ hãng nào.
+**RedGate finds and blocks privacy leaks in vehicle data before you store or share it.**
 
-## Tuần 1 — chạy thử
+Test vehicles and self-driving fleets record camera and lidar clips. Each clip comes with a row of metadata:
+where, when, which vehicle, where the file is stored. Even without the videos, that table can reveal where a driver
+lives. RedGate attacks the table the way a real attacker would, turns what it finds into data rules, and then
+attacks again to measure what still leaks.
 
-```bash
-pip install -r requirements.txt
-python -m redgate.gen_manifest --rows 5000 --vuln-rate 0.08 --seed 42
-python -m redgate.validate data/manifest.csv --truth data/ground_truth.csv
-pytest -q
-```
+> All data in this repository is **synthetic**. It does not come from any manufacturer.
 
-## Tuần 2 — recon + attacks
+## Who is it for?
 
-```bash
-python -m agent.recon data/manifest.csv --backend heuristic --eval
-python -m agent.recon data/manifest.csv --backend ollama --model qwen3:4b --eval   # cần `ollama serve`
-python -m agent.attacks.reident_gps data/manifest.csv --vehicles data/vehicles.csv
-python -m agent.attacks.vin_probe data/manifest.csv --truth data/ground_truth.csv
-```
+- **Data and ML teams** checking a dataset before ingestion or sharing.
+- **Privacy and security teams** who need evidence, not just a checklist.
+- **Students and researchers** studying re-identification from location metadata.
 
-Kết quả trên manifest mặc định (5000 dòng, 20 xe, seed 42):
+## What does it find?
 
-| Attack | Kết quả |
+| Question | Result on the sample data (5,000 clips, 20 vehicles) |
 |---|---|
-| `reident_gps --methods edge` (chỉ clip đầu/cuối chưa cắt) | lộ nhà 4/20 xe, precision 1.0 |
-| `reident_gps` (edge + ngoại suy lộ trình) | lộ nhà 20/20 xe, sai số trung vị ~28 m* |
-| `vin_probe` | 54 VIN + 39 SĐT thô, recall/precision 1.0; token = `sha256[:16]` không salt -> 1 VIN lộ kéo theo ~390 clip của xe đó; dò ngược toàn bộ SĐT ~1.3 phút trên 1 nhân CPU |
+| Can an attacker find drivers' homes? | Yes, 20 of 20 |
+| Are there raw VINs or phone numbers? | 93 rows |
+| Can the "anonymous" tokens be reversed? | Yes, they are unsalted hashes |
+| Is blocking bad rows enough? | No, the homes are still exposed |
 
-\* lộ trình giả lập là đường thẳng nên ngoại suy lạc quan hơn thực tế, nhưng vẫn cho thấy
-chỉ cắt 2 phút đầu/cuối chuyến là chưa đủ.
+See the full [sample pentest report](docs/pentest_report.md).
 
-## Tuần 3 — rulegen: attack -> luật -> kiểm chứng
+## Quick start
+
+Requires Python 3.11 or newer. Everything runs offline on your machine.
 
 ```bash
-python -m agent.rulegen data/manifest.csv --vehicles data/vehicles.csv                    # heuristic
-python -m agent.rulegen data/manifest.csv --vehicles data/vehicles.csv --backend ollama   # LLM chọn template
-python -m redgate.validate data/manifest.csv --rules rules/generated_rules.json --truth data/ground_truth.csv
+git clone https://github.com/plastma65/RedGate.git
+cd RedGate
+python -m venv .venv
+source .venv/bin/activate        # Windows PowerShell: .\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
 ```
 
-Agent chỉ chọn template + tham số trong `redgate/rule_templates.py`. Luật phải bắt đủ bằng chứng và
-không báo nhầm trên dữ liệu sạch mới được nhận. Luật `gate` chặn từng dòng, `advisory` báo lỗi thiết kế.
+Then run the whole loop:
 
-Chạy lại attack sau khi áp luật (20 xe):
+```bash
+# 1. Create sample data with planted vulnerabilities
+python -m redgate.gen_manifest
 
-| | Trước | Sau gate | + token HMAC theo chuyến |
-|---|---|---|---|
-| VIN/SĐT thô | 93 | 0 | 0 |
-| Token khớp danh sách VIN bên ngoài | 20 | 20 | 0 |
-| Nhà lộ qua clip đầu/cuối chuyến | 4 | 0 | 0 |
-| Nhà lộ khi nối chuyến bằng token | 20 | 20 | 0 |
-| Nhà lộ chỉ bằng vị trí, không cần token* | 20 | 20 | **20** |
+# 2. Attack it
+python -m agent.attacks.vin_probe data/manifest.csv
+python -m agent.attacks.reident_gps data/manifest.csv --vehicles data/vehicles.csv
 
-Giới hạn: luật sinh ra chỉ phủ 3/12 lỗ hổng, vì hiện mới có 2 attack. Đổi token cũng chưa đủ, còn phải
-che vị trí quanh nhà/công ty, xem mục dưới (*lộ trình giả lập là đường thẳng nên con số này lạc quan cho kẻ tấn công).
+# 3. Generate and verify rules, then attack again
+python -m agent.rulegen data/manifest.csv --vehicles data/vehicles.csv
 
-### Phát hành bản an toàn — che vị trí
+# 4. Write the report to docs/pentest_report.md
+python -m agent.report data/manifest.csv
+```
 
-```powershell
-$env:REDGATE_KEY = "<chuỗi bí mật, ít nhất 16 ký tự, dùng lại cho mọi lần phát hành>"
+### Create a safer release
+
+Choose a secret key of at least 16 characters. Keep it private and reuse it for every release.
+
+```bash
+export REDGATE_KEY="your-long-secret-key"        # PowerShell: $env:REDGATE_KEY = "your-long-secret-key"
 python -m redgate.sanitize data/manifest.csv --places data/vehicles.csv --rules rules/generated_rules.json --radius 2000
-python -m agent.privacy_sweep   # đo lại bảng dưới, khoảng 1 phút
 ```
 
-`--places` là CSV nội bộ `vehicle_token, lat, lon`, mỗi dòng một địa điểm cần che. Clip trong vùng che vẫn
-được phát hành nhưng mất vị trí và không nối được về chuyến gốc; thêm `--drop` để bỏ hẳn.
+`--places` is an internal CSV with the columns `vehicle_token, lat, lon`, one sensitive place per row. Never publish
+this file or the key.
 
-| Bán kính | Clip còn vị trí | Lộ nhà, tâm vùng dịch bí mật | Lộ nhà, tâm đúng nơi đỗ |
+## How it works
+
+1. **Recon** (`agent/recon.py`, optional) classifies sensitive columns, with regex rules or a local LLM.
+2. **Attack** (`agent/attacks/`) looks for raw identifiers, breaks weak tokens and locates homes from GPS.
+3. **Rules** (`agent/rulegen.py`) picks a rule from a fixed template library. A rule is accepted only if it catches all
+   the evidence; rules that block rows must also raise no false alarms on clean data. The LLM never writes code.
+4. **Release** (`redgate/sanitize.py`) blocks bad rows, hides locations near sensitive places and changes tokens on
+   every trip. Hidden clips are kept, but can no longer be linked to their trip.
+
+### How large should the protected zone be?
+
+| Radius | Clips keeping location | Homes exposed (RedGate) | Homes exposed (zone centered on the home) |
 |---|---|---|---|
 | 500 m | 86% | 68% | 93% |
 | 1000 m | 71% | 38% | 89% |
-| 2000 m (mặc định) | 46% | 21% | 68% |
+| 2000 m (default) | 46% | 21% | 68% |
 | 3000 m | 30% | 13% | 40% |
 
-Đo trên 300 xe giả lập, kẻ tấn công biết cách phòng thủ và nối được mọi chuyến. Chưa kiểm chứng trên dữ liệu
-thật; cũng không che được nội dung ảnh/lidar.
+Centering a zone on the home is weak: anyone who knows the radius can work backwards. RedGate moves each center by a
+secret amount. Measured on 300 synthetic vehicles against an attacker who knows the method and can link every trip of
+a vehicle. Reproduce it with `python -m agent.privacy_sweep` (about 1 minute).
 
-### Báo cáo pentest
+## Optional: use a local LLM
+
+Install [Ollama](https://ollama.com), then:
 
 ```bash
-python -m agent.report data/manifest.csv   # -> docs/pentest_report.md
+ollama pull qwen3:4b
+python -m agent.recon data/manifest.csv --backend ollama --eval
+python -m agent.rulegen data/manifest.csv --vehicles data/vehicles.csv --backend ollama
 ```
 
-Báo cáo mẫu: [docs/pentest_report.md](docs/pentest_report.md). Số liệu lấy thẳng từ kết quả attack và luật,
-không qua LLM; không in VIN, SĐT, token hay tọa độ. Kết quả cũ không khớp manifest thì bị từ chối.
+If the LLM gives an invalid rule, RedGate rejects it and falls back to its built-in choice. In our test `qwen3:4b` chose
+4 of 6 rules correctly.
 
-## Cấu trúc
+## Use it in CI
 
-```
-redgate/
-  gen_manifest.py          # sinh manifest (đội xe có nhà/công ty) + cài 12 loại lỗ hổng
-  schemas/manifest_schema.py  # luật Pandera, tên check = tên lỗ hổng
-  rule_templates.py        # thư viện template luật cho agent chọn
-  sanitize.py              # tạo bản phát hành: che vị trí, cắt liên kết, đổi token
-  validate.py              # chạy luật (viết tay hoặc --rules), xuất findings, chấm recall/precision
-agent/
-  recon.py                 # phân loại cột nhạy cảm (heuristic / LLM qua Ollama)
-  attacks/reident_gps.py   # tìm nhà/công ty từ GPS đầu-cuối chuyến
-  attacks/vin_probe.py     # dò VIN/SĐT thô, bẻ token không salt
-  rulegen.py               # finding -> luật đã kiểm chứng, đo phần còn lộ
-  privacy_sweep.py         # đo bán kính che so với tỉ lệ lộ nhà
-  report.py                # gộp kết quả thành báo cáo pentest
-rules/generated_rules.json # luật do rulegen sinh ra
-tests/
+`validate` exits with code 1 when it finds a violation:
+
+```bash
+python -m redgate.validate data/manifest.csv                                      # 12 handwritten rules
+python -m redgate.validate data/manifest.csv --rules rules/generated_rules.json   # generated rules
 ```
 
-## 12 loại lỗ hổng cài sẵn
+<details>
+<summary>The 12 vulnerability types in the sample data</summary>
 
-| Lỗ hổng | Rủi ro |
+| Vulnerability | Risk |
 |---|---|
-| gps_high_precision | Tọa độ chính xác -> lộ vị trí |
-| trip_edge_not_trimmed | Đầu/cuối chuyến -> lộ nhà/công ty |
-| not_blurred, old_anon_version | Mặt người, biển số chưa ẩn danh |
-| raw_vin, raw_driver_id | Liên kết danh tính chủ xe/tài xế |
-| missing_consent, bad_retention | Thiếu căn cứ pháp lý |
-| public_bucket, region_not_allowed | Lưu sai chỗ / sai vùng |
-| checksum_mismatch, unknown_schema_version | Bị sửa khi truyền / schema trôi |
+| `gps_high_precision` | Precise coordinates reveal location |
+| `trip_edge_not_trimmed` | Trip start/end reveals home or workplace |
+| `not_blurred`, `old_anon_version` | Faces and plates not properly anonymized |
+| `raw_vin`, `raw_driver_id` | Direct link to the owner or driver |
+| `missing_consent`, `bad_retention` | No legal basis to keep the data |
+| `public_bucket`, `region_not_allowed` | Stored in the wrong place |
+| `checksum_mismatch`, `unknown_schema_version` | Altered in transit, or schema drift |
+
+</details>
+
+## Limitations
+
+- **Fixed column names.** RedGate currently expects the columns of the sample manifest. Rename yours to match; a
+  configuration file is planned.
+- **Vietnamese phone numbers only.** Phone detection uses the Vietnamese format. For other countries, change `PHONE_RE` in
+  `agent/attacks/vin_probe.py` and `agent/recon.py`, and `RAW_PATTERNS` in `redgate/rule_templates.py`. VIN detection works for any
+  17-character VIN.
+- **Tested on synthetic data only.** Sample routes are straight lines, so real exposure will differ.
+- **Metadata only.** RedGate does not inspect images or lidar. A clip can still show a recognizable street.
+- **Lower risk, not zero risk.** See the table above before choosing a radius.
+
+Only test data you are authorized to access.
+
+## Project layout
+
+```
+redgate/   data tools: sample generator, rules, validation, safe release
+agent/     red team: recon, attacks, rule generation, privacy measurement, report
+rules/     generated rules
+docs/      sample report and measurements
+tests/     run with: pytest -q
+```
 
 ## Roadmap
-- ~~Tuần 2: agent recon (LLM nhận diện cột nhạy cảm) + 2 kịch bản tấn công (GPS re-identification, VIN probe)~~
-- Tuần 3: ~~agent sinh luật từ finding (Pandera), báo cáo pentest~~, GX Data Docs
-- Sau MVP: k-anonymity, dữ liệu nuScenes/Waymo, CI, đối chiếu luật bảo vệ dữ liệu cá nhân VN
+
+- Configurable column names and policies
+- One installable command: `redgate scan`, `redgate release`
+- Evaluation on public driving datasets such as nuScenes
+- More attacks and Great Expectations export

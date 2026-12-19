@@ -1,14 +1,14 @@
-"""Rulegen (tuần 3): biến kết quả attack thành luật Pandera, rồi tự kiểm chứng luật đó.
+"""Rulegen: turn attack results into Pandera rules, then verify those rules automatically.
 
-Vòng lặp cho mỗi finding:
-  1. đề xuất   heuristic hoặc LLM chọn 1 template trong redgate/rule_templates.py + điền tham số
-  2. kiểm tra  tham số hợp lệ? luật có bắt đủ clip bằng chứng? có báo nhầm trên dữ liệu sạch?
-  3. hỏng thì gửi lý do lại cho LLM (--retries lần), vẫn hỏng thì dùng heuristic
-Cuối cùng cách ly các dòng vi phạm luật gate, chạy lại attack để đo phần còn lộ.
+Loop for every finding:
+  1. propose   the heuristic or the LLM picks one template from redgate/rule_templates.py + parameters
+  2. verify    valid parameters? catches every evidence clip? no false alarms on clean data?
+  3. on failure, send the reason back to the LLM (--retries times), then fall back to the heuristic
+Finally, quarantine the rows that break gate rules and rerun the attacks to measure what still leaks.
 
-LLM không viết code và không thấy giá trị thô (chỉ thấy số đếm và tên cột).
+The LLM writes no code and never sees raw values (only counts and column names).
 
-Chạy (cần chạy 2 attack trước):
+Run (after both attacks):
   python -m agent.rulegen data/manifest.csv --vehicles data/vehicles.csv
   python -m agent.rulegen data/manifest.csv --backend ollama --vehicles data/vehicles.csv
   python -m redgate.validate data/manifest.csv --rules rules/generated_rules.json --truth data/ground_truth.csv
@@ -43,7 +43,7 @@ HIT_M = 300
 # ---------------------------------------------------------------- attack report -> finding
 
 def collect_findings(df: pd.DataFrame, vin: dict, gps: dict) -> list[dict]:
-    """Gộp báo cáo attack thành finding. `name` trùng tên lỗ hổng trong ground truth nếu có."""
+    """Merge attack reports into findings. `name` equals the ground-truth vulnerability name, if any."""
     out = []
     schemes = vin["token_schemes"]
     groups: dict[tuple[str, str], list[str]] = {}
@@ -87,7 +87,7 @@ def collect_findings(df: pd.DataFrame, vin: dict, gps: dict) -> list[dict]:
     return out
 
 
-# ---------------------------------------------------------------- đề xuất luật
+# ---------------------------------------------------------------- rule proposal
 
 def propose_heuristic(f: dict) -> dict:
     x = f["facts"]
@@ -100,16 +100,16 @@ def propose_heuristic(f: dict) -> dict:
         return {"template": "token_not_plain_hash",
                 "params": {"column": x["column"], "algo": x["algo"], "hex_len": x["hex_len"]}}
     if f["type"] == "trip_edge":
-        # làm tròn lên phút kế tiếp, lớn hơn hẳn mọi bằng chứng
+        # round up to the next minute, strictly above all the evidence
         cut = 60 * (math.floor(x["max_seconds_from_edge"] / 60) + 1)
         return {"template": "trip_edge_trim", "params": {"cut_s": cut}}
     if f["type"] == "linkable_trips":
         return {"template": "max_trips_per_token", "params": {"column": x["column"], "max_trips": 1}}
-    raise ValueError(f"loại finding lạ: {f['type']}")
+    raise ValueError(f"unknown finding type: {f['type']}")
 
 
 def llm_schema(df: pd.DataFrame) -> dict:
-    """JSON schema: mỗi template một nhánh, tham số bị giới hạn đúng như check_spec."""
+    """JSON schema: one branch per template, with the same parameter limits as check_spec."""
     branches = []
     for name, t in TEMPLATES.items():
         props = {}
@@ -139,11 +139,11 @@ def build_prompt(f: dict, feedback: str = "") -> str:
             'Return JSON: {"template": "<name>", "params": {...}, "reason": "<at most 15 words>"}')
 
 
-# ---------------------------------------------------------------- kiểm chứng
+# ---------------------------------------------------------------- verification
 
 def verify(spec: dict, f: dict, df: pd.DataFrame, clean: pd.DataFrame) -> dict:
-    """RuleError nếu luật không dùng được. Finding kiểu dòng cần luật gate bắt đủ bằng chứng và
-    không báo nhầm; finding kiểu thiết kế cần luật advisory thật sự báo động trên dữ liệu."""
+    """Raise RuleError if the rule is unusable. Row findings need a gate rule that catches all evidence
+    without false alarms; design findings need an advisory rule that really fires on the data."""
     spec = check_spec(spec, df)
     want = "gate" if f["evidence"] else "advisory"
     if TEMPLATES[spec["template"]].level != want:
@@ -166,7 +166,7 @@ def verify(spec: dict, f: dict, df: pd.DataFrame, clean: pd.DataFrame) -> dict:
 
 def make_rule(f: dict, df: pd.DataFrame, clean: pd.DataFrame,
               ask: Callable[[str], str] | None = None, retries: int = 1) -> dict:
-    """ask: hàm nhận prompt trả về text của LLM; None = chỉ dùng heuristic."""
+    """ask: function taking a prompt and returning the LLM's text; None = heuristic only."""
     rejected: list[dict] = []
     spec, source, check = None, "heuristic", None
     if ask:
@@ -194,11 +194,11 @@ def make_rule(f: dict, df: pd.DataFrame, clean: pd.DataFrame,
             "verified": check, **({"rejected": rejected} if rejected else {})}
 
 
-# ---------------------------------------------------------------- đo phần còn lộ
+# ---------------------------------------------------------------- residual leakage
 
 def homes_located(df: pd.DataFrame, vehicles: pd.DataFrame, methods: tuple[str, ...],
                   use_token: bool = True) -> int:
-    """Số nhà bị tìm ra. use_token=False: kẻ tấn công bỏ qua token, chỉ gom cụm theo địa lý."""
+    """Number of homes found. use_token=False: the attacker ignores tokens and clusters by geography."""
     if use_token:
         places = reident_gps.attack(df, methods=methods)
         return reident_gps.evaluate(places, vehicles, HIT_M)["vehicles_home_located"]
@@ -208,7 +208,7 @@ def homes_located(df: pd.DataFrame, vehicles: pd.DataFrame, methods: tuple[str, 
 
 
 def measure(df: pd.DataFrame, vehicles: pd.DataFrame) -> dict:
-    known = set(vehicles["vehicle_token"])  # = hash tính lại được từ danh sách VIN bên ngoài
+    known = set(vehicles["vehicle_token"])  # = hashes recomputed from an external VIN list
     return {
         "rows": len(df),
         "raw_identifiers": len(vin_probe.probe(df)),
@@ -238,9 +238,9 @@ def main() -> None:
     ap.add_argument("--model", default=os.environ.get("REDGATE_MODEL", "qwen3:4b"))
     ap.add_argument("--host", default=os.environ.get("OLLAMA_HOST", "http://localhost:11434"))
     ap.add_argument("--retries", type=int, default=1)
-    ap.add_argument("--clean", type=Path, help="manifest sạch đã duyệt để đo báo nhầm "
-                                               "(mặc định: sinh 2000 dòng sạch, seed khác)")
-    ap.add_argument("--vehicles", type=Path, help="data/vehicles.csv: đo phần còn lộ sau khi áp luật")
+    ap.add_argument("--clean", type=Path, help="approved clean manifest for false-alarm checks "
+                                               "(default: generate 2000 clean rows with another seed)")
+    ap.add_argument("--vehicles", type=Path, help="data/vehicles.csv: measure what still leaks after the rules")
     ap.add_argument("--out", type=Path, default=Path("rules/generated_rules.json"))
     args = ap.parse_args()
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -250,7 +250,7 @@ def main() -> None:
     vin, gps = (json.loads(p.read_text(encoding="utf-8")) for p in (args.vin, args.gps))
     ids = {f["clip_id"] for f in vin["findings"]} | {c for p in gps["places"] for c in p["evidence_clip_ids"]}
     if not ids <= set(df["clip_id"]):
-        sys.exit("Báo cáo attack không khớp manifest này. Hãy chạy lại 2 attack rồi chạy rulegen.")
+        sys.exit("The attack reports do not match this manifest. Rerun both attacks, then rulegen.")
 
     ask = None
     if args.backend == "ollama":
@@ -266,9 +266,9 @@ def main() -> None:
         v = r["verified"]
         params = ", ".join(f"{k}={x}" for k, x in r["params"].items())
         print(f"  [{r['level']:<8}] {r['name']:<27} {r['template']}({params})  "
-              f"bắt {v['flagged_rows']} dòng, dữ liệu sạch bị báo {v['clean_rows_flagged']}  <{r['source']}>", flush=True)
+              f"catches {v['flagged_rows']} rows, flags {v['clean_rows_flagged']} clean rows  <{r['source']}>", flush=True)
         for x in r.get("rejected", []):
-            print(f"             LLM bị từ chối: {x['error']}")
+            print(f"             LLM answer rejected: {x['error']}")
 
     result = {"source": args.manifest.as_posix(), "backend": args.backend,
               "model": args.model if ask else None, "rules": rules}
@@ -276,10 +276,10 @@ def main() -> None:
         result["residual_risk"] = residual_risk(df, rules, pd.read_csv(args.vehicles))
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"{len(rules)} luật -> {args.out}")
+    print(f"{len(rules)} rules -> {args.out}")
     if args.vehicles:
         rr = result["residual_risk"]
-        print(f"\nChạy lại attack ({rr['vehicles']} xe):{'':<9}{'trước':>8}{'sau gate':>10}{'+đổi token':>12}")
+        print(f"\nAttacks rerun ({rr['vehicles']} vehicles):{'':<6}{'before':>8}{'gated':>10}{'+rotation':>12}")
         for k in rr["before"]:
             print(f"  {k:<28}{rr['before'][k]:>8}{rr['after_gate'][k]:>10}"
                   f"{rr['after_gate_and_token_rotation'][k]:>12}")

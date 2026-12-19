@@ -1,1 +1,1 @@
-"""Kịch bản tấn công chạy trên manifest. Mỗi module có hàm attack() + evaluate() + main()."""
+"""Attack scenarios run against a manifest. Each module has attack() + evaluate() + main()."""

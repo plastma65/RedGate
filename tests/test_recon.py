@@ -71,7 +71,7 @@ def test_ollama_retries_columns_the_llm_skipped(df):
     def lazy_llm(prompt):
         calls.append(prompt)
         cols = list(df.columns)
-        # lần đầu bỏ sót 2 cột cuối (đúng lỗi qwen3:4b gặp với size_bytes, checksum)
+        # skip the last 2 columns at first (a real qwen3:4b failure with size_bytes, checksum)
         keep = cols[:-2] if len(calls) == 1 else [c for c in cols if f"\"{c}\"" in prompt]
         return json.dumps({"columns": [
             {"column": c, "category": sorted(EXPECTED[c])[0], "reason": "x"} for c in keep]})

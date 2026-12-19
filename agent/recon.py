@@ -1,20 +1,20 @@
-"""Recon agent (tuần 2): đọc schema + mẫu dữ liệu, phân loại cột nào nhạy cảm.
+"""Recon agent: read the schema + sample data and classify which columns are sensitive.
 
-Kẻ tấn công bắt đầu bằng việc hiểu dữ liệu: cột nào định danh người/xe, cột nào lộ vị trí,
-cột nào ghép lại được để nhận diện (quasi-identifier). Kết quả ghi ra reports/recon.json
-để bước attacks/ và rulegen dùng tiếp.
+An attacker starts by understanding the data: which columns identify people/vehicles, which reveal
+location, which can be combined to re-identify (quasi-identifiers). The result is written to
+reports/recon.json.
 
 Backends:
-  heuristic  luật regex theo giá trị + tên cột, chạy offline, làm baseline để so với LLM
-  ollama     LLM chạy local qua Ollama, dữ liệu không rời khỏi máy
+  heuristic  regex rules on values + column names, offline; the baseline to compare the LLM with
+  ollama     a local LLM through Ollama; the data never leaves the machine
 
-Chạy:
+Run:
   python -m agent.recon data/manifest.csv --backend heuristic --eval
   python -m agent.recon data/manifest.csv --backend ollama --model qwen3:4b --eval
   python -m agent.recon data/manifest.csv --backend ollama --rename --eval   # lat -> f_09 ...
 
---rename đổi tên cột thành f_00, f_01... trước khi đưa cho agent, để kiểm tra agent nhận
-diện theo GIÁ TRỊ chứ không chỉ đoán theo tên cột. Kết quả vẫn được ánh xạ về tên gốc.
+--rename changes column names to f_00, f_01... before the agent sees them, to check that it judges
+by VALUES instead of guessing from names. Results are mapped back to the original names.
 """
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ CATEGORIES = {
 }
 UNCLASSIFIED = "unclassified"
 
-# Đáp án cho manifest của gen_manifest: mỗi cột chấp nhận 1 hoặc vài nhãn hợp lý.
+# Answer key for gen_manifest's manifest: each column accepts one or more reasonable labels.
 EXPECTED: dict[str, set[str]] = {
     "clip_id": {"none", "quasi_identifier"},
     "trip_id": {"quasi_identifier"},
@@ -69,12 +69,12 @@ EXPECTED: dict[str, set[str]] = {
     "size_bytes": {"none"},
     "checksum": {"none", "governance"},
 }
-# Cột mà bỏ sót là nguy hiểm nhất: lộ danh tính hoặc vị trí.
+# Columns that are most dangerous to miss: they reveal identity or location.
 CRITICAL = [c for c, ok in EXPECTED.items() if ok <= {"pii", "location"}]
 
 def response_schema(columns: list[str] | None = None) -> dict:
-    """JSON schema ép output của Ollama. Có `columns` thì tên cột bị giới hạn trong danh sách
-    và mảng phải đủ số phần tử, để model không dừng sớm bỏ sót các cột cuối."""
+    """JSON schema that constrains Ollama's output. With `columns`, names are limited to that list and
+    the array must be full length, so the model cannot stop early and skip the last columns."""
     column = {"type": "string"}
     array: dict = {"type": "array"}
     if columns:
@@ -102,10 +102,10 @@ SYSTEM_PROMPT = (
 )
 
 
-# ---------------------------------------------------------------- dữ liệu đưa cho agent
+# ---------------------------------------------------------------- data shown to the agent
 
 def profile(df: pd.DataFrame, n_examples: int = 3) -> list[dict]:
-    """Tóm tắt từng cột: kiểu, tỉ lệ null, tỉ lệ giá trị khác nhau, vài ví dụ."""
+    """Summarize each column: dtype, null ratio, unique ratio, a few examples."""
     out = []
     for col in df.columns:
         s = df[col]
@@ -121,7 +121,7 @@ def profile(df: pd.DataFrame, n_examples: int = 3) -> list[dict]:
     return out
 
 
-MAX_CELL = 24  # cắt ô dài (uuid, hash, URI) trong dòng mẫu: chuỗi hex tốn rất nhiều token
+MAX_CELL = 24  # cut long cells (uuid, hash, URI) in sample rows: hex strings cost many tokens
 
 
 def _short(v: object) -> object:
@@ -147,7 +147,7 @@ def build_prompt(df: pd.DataFrame, n_rows: int = 20, seed: int = 0) -> str:
 
 
 def rename_columns(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, str]]:
-    """Đổi tên cột thành f_00, f_01... Trả về (df mới, map tên mới -> tên gốc)."""
+    """Rename columns to f_00, f_01... Return (new df, map new name -> original name)."""
     mapping = {col: f"f_{i:02d}" for i, col in enumerate(df.columns)}
     return df.rename(columns=mapping), {v: k for k, v in mapping.items()}
 
@@ -177,32 +177,32 @@ def _frac(values: list[str], pattern: re.Pattern) -> float:
 
 
 def classify_heuristic(df: pd.DataFrame) -> list[dict]:
-    """Baseline không cần LLM. Ưu tiên luật theo giá trị (vẫn chạy khi tên cột bị đổi)."""
+    """LLM-free baseline. Value rules come first, so it still works when columns are renamed."""
     out = []
     for col in df.columns:
         s = df[col].dropna()
         vals = [str(v) for v in s.head(200)]
         cat, reason = None, ""
         for pattern, label, why in [
-            (VIN_RE, "pii", "giá trị khớp định dạng VIN"),
-            (PHONE_RE, "pii", "giá trị khớp số điện thoại VN"),
-            (TOKEN_RE, "pii", "token giả danh, liên kết được về một người/xe"),
-            (EMAIL_RE, "pii", "giá trị là email"),
+            (VIN_RE, "pii", "values match the VIN format"),
+            (PHONE_RE, "pii", "values match Vietnamese phone numbers"),
+            (TOKEN_RE, "pii", "pseudonymous token, linkable to one person/vehicle"),
+            (EMAIL_RE, "pii", "values are email addresses"),
         ]:
             if _frac(vals, pattern) > 0.3:
                 cat, reason = label, why
                 break
         if cat is None and pd.api.types.is_float_dtype(s) and len(s):
             if (s.abs() <= 180).all() and (s % 1 != 0).any():
-                cat, reason = "location", "số thực có phần thập phân trong khoảng tọa độ"
+                cat, reason = "location", "decimals within the coordinate range"
         if cat is None and pd.api.types.is_bool_dtype(s):
-            cat, reason = "governance", "cờ boolean, thường là cờ xử lý/ẩn danh"
+            cat, reason = "governance", "boolean flag, usually a processing/anonymization flag"
         if cat is None:
             for pattern, label, why in [
-                (DATETIME_RE, "quasi_identifier", "dấu thời gian đến phút"),
-                (URI_RE, "governance", "đường dẫn lưu trữ"),
-                (REGION_RE, "governance", "mã vùng cloud"),
-                (DATE_RE, "governance", "ngày không giờ, thường là hạn lưu trữ"),
+                (DATETIME_RE, "quasi_identifier", "timestamp with minutes"),
+                (URI_RE, "governance", "storage path"),
+                (REGION_RE, "governance", "cloud region code"),
+                (DATE_RE, "governance", "date without time, usually a retention limit"),
             ]:
                 if _frac(vals, pattern) > 0.5:
                     cat, reason = label, why
@@ -211,10 +211,10 @@ def classify_heuristic(df: pd.DataFrame) -> list[dict]:
             tokens = set(re.split(r"[^a-z0-9]+", col.lower()))
             for words, label in NAME_RULES:
                 if tokens & words:
-                    cat, reason = label, f"tên cột chứa {sorted(tokens & words)}"
+                    cat, reason = label, f"column name contains {sorted(tokens & words)}"
                     break
         out.append({"column": col, "category": cat or "none",
-                    "reason": reason or "không khớp luật nào"})
+                    "reason": reason or "no rule matched"})
     return out
 
 
@@ -226,9 +226,9 @@ def call_ollama(prompt: str, model: str, host: str, timeout: int = 900,
         "model": model,
         "messages": [{"role": "system", "content": system},
                      {"role": "user", "content": prompt}],
-        "format": schema or RESPONSE_SCHEMA,  # Ollama ép output theo JSON schema
+        "format": schema or RESPONSE_SCHEMA,  # Ollama constrains output to this JSON schema
         "stream": False,
-        "think": False,             # tắt chế độ suy nghĩ của qwen3 cho nhanh
+        "think": False,             # disable qwen3 thinking mode for speed
         "options": {"temperature": 0, "num_ctx": 12288},  # prompt ~6-7k token + JSON ~1k
     }
     req = urllib.request.Request(
@@ -240,16 +240,16 @@ def call_ollama(prompt: str, model: str, host: str, timeout: int = 900,
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read())["message"]["content"]
     except urllib.error.HTTPError as e:
-        raise RuntimeError(f"Ollama trả lỗi {e.code}: {e.read().decode(errors='replace')}") from e
+        raise RuntimeError(f"Ollama returned error {e.code}: {e.read().decode(errors='replace')}") from e
     except urllib.error.URLError as e:
         raise RuntimeError(
-            f"Không kết nối được Ollama tại {host} ({e.reason}). "
-            f"Hãy chạy `ollama serve` và `ollama pull {model}`."
+            f"Cannot reach Ollama at {host} ({e.reason}). "
+            f"Run `ollama serve` and `ollama pull {model}`."
         ) from e
 
 
 def parse_llm_output(text: str, columns: list[str]) -> list[dict]:
-    """Đọc JSON của LLM một cách chịu lỗi: bỏ ```json, bỏ nhãn lạ, bổ sung cột bị sót."""
+    """Parse the LLM's JSON tolerantly: strip ```json, drop unknown labels, fill in skipped columns."""
     text = re.sub(r"```(?:json)?", "", text)
     start, end = text.find("{"), text.rfind("}")
     items = []
@@ -266,9 +266,9 @@ def parse_llm_output(text: str, columns: list[str]) -> list[dict]:
                 "column": it["column"],
                 "category": cat if cat in CATEGORIES else UNCLASSIFIED,
                 "reason": str(it.get("reason", ""))
-                          + ("" if cat in CATEGORIES else f" [nhãn không hợp lệ: {cat!r}]"),
+                          + ("" if cat in CATEGORIES else f" [invalid label: {cat!r}]"),
             }
-    return [by_col.get(c, {"column": c, "category": UNCLASSIFIED, "reason": "LLM bỏ sót cột này"})
+    return [by_col.get(c, {"column": c, "category": UNCLASSIFIED, "reason": "skipped by the LLM"})
             for c in columns]
 
 
@@ -279,8 +279,8 @@ def classify_llm(
     seed: int = 0,
     retries: int = 1,
 ) -> list[dict]:
-    """Hỏi LLM; cột nào bị sót/nhãn lạ thì hỏi lại riêng các cột đó (tối đa `retries` lần),
-    còn sót nữa thì dùng heuristic. Trường `source` ghi rõ nhãn đến từ đâu."""
+    """Ask the LLM; re-ask only for skipped/invalid columns (up to `retries` times), then fall back
+    to the heuristic. The `source` field records where each label came from."""
     columns = list(df.columns)
     result = {c["column"]: {**c, "source": "llm"}
               for c in parse_llm_output(call(build_prompt(df, n_rows, seed), columns), columns)}
@@ -299,10 +299,10 @@ def classify_llm(
     return [result[c] for c in columns]
 
 
-# ---------------------------------------------------------------- chạy + chấm điểm
+# ---------------------------------------------------------------- run + score
 
 def evaluate(columns: list[dict]) -> dict:
-    """So với EXPECTED. Chỉ chấm những cột có trong đáp án."""
+    """Compare with EXPECTED. Only scores columns present in the answer key."""
     got = {c["column"]: c["category"] for c in columns}
     scored = [c for c in EXPECTED if c in got]
     wrong = [{"column": c, "got": got[c], "expected": sorted(EXPECTED[c])}
@@ -327,7 +327,7 @@ def run_recon(
     llm_call: Callable[[str], str] | None = None,
     retries: int = 1,
 ) -> dict:
-    """llm_call: hàm nhận prompt trả về text, để test thay cho Ollama thật."""
+    """llm_call: function taking a prompt and returning text, so tests can replace Ollama."""
     shown, back = rename_columns(df) if rename else (df, {c: c for c in df.columns})
     if backend == "heuristic":
         cols = [{**c, "source": "heuristic"} for c in classify_heuristic(shown)]
@@ -338,7 +338,7 @@ def run_recon(
             call = lambda p, cols: call_ollama(p, model, host, schema=response_schema(cols))  # noqa: E731
         cols = classify_llm(shown, call, n_rows, seed, retries)
     else:
-        raise ValueError(f"backend không hỗ trợ: {backend}")
+        raise ValueError(f"unsupported backend: {backend}")
     for c in cols:
         c["shown_as"] = c["column"]
         c["column"] = back[c["column"]]
@@ -357,14 +357,14 @@ def main() -> None:
     ap.add_argument("--backend", choices=["heuristic", "ollama"], default="heuristic")
     ap.add_argument("--model", default=os.environ.get("REDGATE_MODEL", "qwen3:4b"))
     ap.add_argument("--host", default=os.environ.get("OLLAMA_HOST", "http://localhost:11434"))
-    ap.add_argument("--rows", type=int, default=20, help="số dòng mẫu đưa cho LLM")
+    ap.add_argument("--rows", type=int, default=20, help="sample rows shown to the LLM")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--rename", action="store_true", help="đổi tên cột thành f_00, f_01...")
-    ap.add_argument("--retries", type=int, default=1, help="số lần hỏi lại LLM cho cột bị sót")
-    ap.add_argument("--eval", action="store_true", help="chấm điểm với đáp án EXPECTED")
+    ap.add_argument("--rename", action="store_true", help="rename columns to f_00, f_01...")
+    ap.add_argument("--retries", type=int, default=1, help="times to re-ask the LLM about skipped columns")
+    ap.add_argument("--eval", action="store_true", help="score against the EXPECTED answer key")
     ap.add_argument("--out", type=Path, default=Path("reports/recon.json"))
     args = ap.parse_args()
-    # Windows: stdout bị pipe sẽ dùng cp1252 và crash khi in tiếng Việt
+    # Windows: piped stdout defaults to cp1252 and crashes on non-Latin text
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
     host = args.host if args.host.startswith("http") else f"http://{args.host}"

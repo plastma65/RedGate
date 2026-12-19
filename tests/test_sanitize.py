@@ -22,7 +22,7 @@ def test_zone_hides_place_sticky_and_depends_on_key():
     centers = [sz.zone_center(21.0, 105.8, f"p{i}", 1000, KEY) for i in range(300)]
     d = [np.hypot((la - 21.0) * sz.METERS_PER_DEG,
                   (lo - 105.8) * sz.METERS_PER_DEG * np.cos(np.radians(21.0))) for la, lo in centers]
-    assert max(d) <= 1001 and np.mean(d) > 500  # địa điểm luôn trong vùng, tâm hiếm khi trùng
+    assert max(d) <= 1001 and np.mean(d) > 500  # the place is always inside, rarely at the center
 
 
 def test_release_keeps_every_clip_but_unlinks_hidden_ones(world):
@@ -33,12 +33,12 @@ def test_release_keeps_every_clip_but_unlinks_hidden_ones(world):
     assert len(hidden) and len(shown)
     assert not set(sz.TIMING_COLUMNS) & set(out.columns)
     assert not set(out["vehicle_token"]) & set(df["vehicle_token"])
-    # clip bị che không được nối về chuyến gốc bằng bất cứ cột nào
+    # no column may link a hidden clip back to its trip
     assert hidden["trip_id"].is_unique and not set(hidden["trip_id"]) & set(df["trip_id"])
     assert hidden["vehicle_token"].is_unique and hidden["driver_token"].is_unique
     assert hidden[["lon", *sz.LINKING_COLUMNS]].isna().all().all()
     assert hidden["captured_at"].str.fullmatch(r"\d{4}-\d{2}-\d{2}").all()
-    assert out["clip_id"].is_monotonic_increasing  # thứ tự dòng gốc gom các clip cùng chuyến
+    assert out["clip_id"].is_monotonic_increasing  # original row order groups clips of one trip
 
 
 def test_drop_mode_matches_shown_rows(world):

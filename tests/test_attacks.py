@@ -63,7 +63,7 @@ def test_vin_probe_links_raw_value_to_whole_vehicle_history(data):
     result = vin_probe.attack(df, bench=False)
     top = result["linkage"][0]
     assert top["linked_clips"] > 1 and top["linked_trips"] > 1
-    assert all("*" in f["masked"] for f in result["findings"])  # báo cáo không in giá trị thô
+    assert all("*" in f["masked"] for f in result["findings"])  # reports never print raw values
 
 
 def test_vin_probe_on_clean_data_finds_nothing():

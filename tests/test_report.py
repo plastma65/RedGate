@@ -1,4 +1,5 @@
 import copy
+import re
 from datetime import date
 
 import pandas as pd
@@ -41,14 +42,14 @@ def test_every_finding_is_reported_with_its_rule(data):
     assert {r["name"] for r in rules["rules"]} <= {f["name"] for f in fs}
     assert all(f["rule"] for f in fs if f["name"] != "location_only")
     assert all(f"### {f['id']}. {f['title']}" in text for f in fs)
-    assert "None" not in text and "nan" not in text.lower()
+    assert "None" not in text and not re.search(r"\bnan\b", text, re.I)
 
 
 def test_numbers_come_from_the_results(data):
     df, _, _, rules, text, _ = data
     b = rules["residual_risk"]["before"]
-    assert f"**{b['homes_by_token_linking']}/{FLEET} xe**" in text
-    assert f"| Dòng có định danh thô | {b['raw_identifiers']} | 0 | 0 |" in text
+    assert f"**{b['homes_by_token_linking']}/{FLEET} vehicles**" in text
+    assert f"| Rows with raw identifiers | {b['raw_identifiers']} | 0 | 0 |" in text
 
 
 def test_stale_inputs_are_refused(data):

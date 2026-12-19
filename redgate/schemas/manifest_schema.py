@@ -1,7 +1,7 @@
-"""Bộ luật Pandera cho manifest. Mỗi check có tên = tên lỗ hổng trong gen_manifest.VULNS,
-để so khớp kết quả với ground truth.
+"""Pandera rules for the manifest. Each check is named after a vulnerability in gen_manifest.VULNS,
+so results can be compared with the ground truth.
 
-Tuần 1: viết tay. Tuần 3: agent sẽ sinh thêm luật theo cùng khuôn này.
+These rules are handwritten; agent/rulegen.py generates more from attack results.
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ VIN_RE = re.compile(r"^[A-HJ-NPR-Z0-9]{17}$")
 
 
 def _max_decimals(s: pd.Series) -> pd.Series:
-    """True nếu số chữ số thập phân <= GPS_DECIMALS."""
+    """True if the number of decimals is <= GPS_DECIMALS."""
     return (s.round(GPS_DECIMALS) - s).abs() < 1e-9
 
 
@@ -50,7 +50,7 @@ def _trip_edge_ok(df: pd.DataFrame) -> pd.Series:
 
 
 def rule(name: str, fn) -> Check:
-    """Check theo từng phần tử, có tên = tên lỗ hổng (built-in check bỏ qua name)."""
+    """Element-wise check named after the vulnerability (built-in checks ignore name)."""
     return Check(fn, element_wise=True, name=name, ignore_na=True)
 
 

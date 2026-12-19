@@ -1,9 +1,10 @@
-"""Report (tuần 3): gộp recon + attack + rulegen thành báo cáo pentest Markdown.
+"""Report: combine recon + attacks + rulegen into a Markdown pentest report.
 
-Mọi con số lấy thẳng từ file kết quả hoặc tính lại từ manifest, không nhờ LLM viết, nên báo cáo
-không thể bịa số. Không in VIN/SĐT thô, tọa độ nhà hay token đầy đủ.
+Every number comes straight from the result files or is recomputed from the manifest. No LLM writes
+any of it, so the report cannot invent figures. Raw VINs/phones, home coordinates and tokens are never
+printed.
 
-Chạy (sau 2 attack và rulegen --vehicles):
+Run (after both attacks and rulegen --vehicles):
   python -m agent.report data/manifest.csv
 """
 from __future__ import annotations
@@ -22,69 +23,72 @@ from agent.rulegen import collect_findings
 from redgate.rule_templates import run_rules
 from redgate.validate import run as run_manual_rules
 
-SEVERITY = {"high": "Cao", "medium": "Trung bình"}
+SEVERITY = {"high": "High", "medium": "Medium"}
 ORDER = list(SEVERITY)
 CWE = {
-    "359": "CWE-359 (lộ thông tin cá nhân)",
-    "759": "CWE-759 (hash một chiều không salt)",
-    "1230": "CWE-1230 (lộ thông tin nhạy cảm qua metadata)",
+    "359": "CWE-359 (exposure of private personal information)",
+    "759": "CWE-759 (one-way hash without a salt)",
+    "1230": "CWE-1230 (exposure of sensitive information through metadata)",
 }
-CATEGORY = {"pii": "Định danh / token giả danh", "location": "Vị trí",
-            "quasi_identifier": "Ghép lại thì nhận diện được", "governance": "Quản trị, tuân thủ"}
+CATEGORY = {"pii": "Identifiers / pseudonymous tokens", "location": "Location",
+            "quasi_identifier": "Re-identifying when combined", "governance": "Governance, compliance"}
+BLOCKED, FIX_PIPELINE, REDUCED = "Blocked by a rule", "Pipeline fix needed", "Reducible, not eliminated"
 
-# Nội dung viết tay theo loại finding; số liệu được điền ở build_findings().
+# Handwritten text per finding type; build_findings() fills in the numbers.
 TEXT = {
     "raw_identifier": {
-        "title": "{kind} thô trong cột `{column}`", "cwe": ["359"],
-        "impact": "Ai đọc được manifest là biết ngay danh tính. Một giá trị thô còn kéo theo các "
-                  "clip khác của cùng xe/tài xế, dù những clip đó đã được token hóa.",
-        "fix": "Token hóa ngay trên xe hoặc ở cổng nhận dữ liệu. Xóa giá trị thô đã lỡ lưu, kể cả "
-               "trong bản sao lưu và log."},
+        "title": "Raw {kind} in column `{column}`", "cwe": ["359"],
+        "impact": "Anyone who can read the manifest learns the identity at once. One raw value also exposes "
+                  "the other clips of the same vehicle/driver, even those already tokenized.",
+        "fix": "Tokenize in the vehicle or at the ingestion gateway. Delete raw values already stored, "
+               "including in backups and logs."},
     "weak_token": {
-        "title": "Token trong `{column}` tính ngược lại được", "cwe": ["759", "359"],
-        "impact": "Token không phải giả danh thật: ai có danh sách VIN hoặc số điện thoại đều tự "
-                  "tính ra token và tìm được mọi clip liên quan.",
-        "fix": "Thay bằng HMAC với khóa bí mật giữ trong KMS, có lịch xoay khóa, rồi tạo lại toàn "
-               "bộ token cũ. Chỉ thêm salt công khai là chưa đủ, vì số điện thoại vẫn dò hết được."},
+        "title": "Tokens in `{column}` are reversible", "cwe": ["759", "359"],
+        "impact": "The tokens are not real pseudonyms: anyone with a list of VINs or phone numbers can "
+                  "recompute them and find every related clip.",
+        "fix": "Use HMAC with a secret key held in a KMS, with a key rotation plan, then regenerate all old "
+               "tokens. A public salt is not enough, because phone numbers can still be exhausted."},
     "trip_edge": {
-        "title": "Clip sát đầu/cuối chuyến chưa bị cắt", "cwe": ["1230", "359"],
-        "impact": "Các clip này được ghi khi xe vừa rời hoặc sắp đến nơi đỗ. Gom các chuyến của "
-                  "cùng một xe là ra nhà hoặc nơi làm việc.",
-        "fix": "Cắt vùng đầu/cuối chuyến trước khi tải lên và giữ luật bên dưới làm lớp chặn thứ hai."},
+        "title": "Clips close to trip start/end are not trimmed", "cwe": ["1230", "359"],
+        "impact": "These clips were recorded just after leaving or just before reaching a parking place. "
+                  "Combining the trips of one vehicle reveals the home or workplace.",
+        "fix": "Trim trip ends before upload and keep the rule below as a second layer."},
     "linkable_trips": {
-        "title": "Token cố định cho phép nối mọi chuyến của một xe", "cwe": ["1230"],
-        "impact": "Dù đã cắt đầu/cuối, ngoại suy nhiều chuyến của cùng một token vẫn ra nhà và nơi làm việc.",
-        "fix": "Cấp token khác nhau cho từng chuyến. Việc cần nối chuyến thì làm ở hệ thống riêng có "
-               "kiểm soát truy cập."},
+        "title": "Fixed tokens link every trip of a vehicle", "cwe": ["1230"],
+        "impact": "Even with trimmed trip ends, extrapolating many trips that share a token still finds the "
+                  "home and workplace.",
+        "fix": "Issue a different token per trip. Do any work that needs trip linking in a separate, "
+               "access-controlled system."},
     "location_only": {
-        "title": "Vị trí vẫn lộ nhà khi không dùng token", "cwe": ["1230"],
-        "impact": "Chỉ gom cụm điểm đầu/cuối ngoại suy theo địa lý, không cần biết xe nào, vẫn ra vị "
-                  "trí nhà. Đổi token không chặn được cách này.",
-        "fix": "Phát hành bản đã qua `redgate.sanitize`: xóa vị trí trong vùng che quanh nhà/công ty, tâm "
-               "vùng bị dịch bằng khóa bí mật, và bỏ `trip_offset_s`, `trip_duration_s`."},
+        "title": "Location alone still reveals homes", "cwe": ["1230"],
+        "impact": "Clustering extrapolated trip ends by geography finds homes without knowing which vehicle "
+                  "made the trip. Rotating tokens does not stop this.",
+        "fix": "Release data through `redgate.sanitize`: it removes locations inside protected zones around "
+               "sensitive places, displaces each zone center with a secret key, and drops `trip_offset_s` "
+               "and `trip_duration_s`."},
 }
 
 
 def load(path: Path) -> dict:
     if not path.exists():
-        sys.exit(f"Thiếu {path}. Hãy chạy 2 attack và `agent.rulegen --vehicles` trước.")
+        sys.exit(f"Missing {path}. Run both attacks and `agent.rulegen --vehicles` first.")
     return json.loads(path.read_text(encoding="utf-8"))
 
 
 def check_fresh(df: pd.DataFrame, vin: dict, gps: dict, rules: dict) -> None:
-    """Các file kết quả phải thuộc đúng manifest này, nếu không báo cáo sẽ trộn số liệu cũ."""
+    """Result files must belong to this manifest, otherwise the report would mix in stale numbers."""
     ids = ({f["clip_id"] for f in vin["findings"]}
            | {c for p in gps["places"] for c in p["evidence_clip_ids"]})
     if not ids <= set(df["clip_id"]):
-        raise ValueError("báo cáo attack không khớp manifest")
+        raise ValueError("the attack reports do not match the manifest")
     if "residual_risk" not in rules:
-        raise ValueError("file luật thiếu residual_risk, hãy chạy rulegen với --vehicles")
+        raise ValueError("the rules file lacks residual_risk, run rulegen with --vehicles")
     if rules["residual_risk"]["before"]["rows"] != len(df):
-        raise ValueError("file luật được sinh từ manifest khác")
+        raise ValueError("the rules file was generated from another manifest")
     for r in rules["rules"]:
         now = run_rules(df, [r], None)["clip_id"].nunique()
         if now != r["verified"]["flagged_rows"]:
-            raise ValueError(f"luật {r['name']} bắt {now} dòng, file luật ghi {r['verified']['flagged_rows']}")
+            raise ValueError(f"rule {r['name']} catches {now} rows, the rules file says {r['verified']['flagged_rows']}")
 
 
 def build_findings(df: pd.DataFrame, vin: dict, gps: dict, rules: dict) -> list[dict]:
@@ -94,38 +98,39 @@ def build_findings(df: pd.DataFrame, vin: dict, gps: dict, rules: dict) -> list[
     out = []
     for f in collect_findings(df, vin, gps):
         x, kind, ev = f["facts"], f["type"], []
-        fill = {"column": x.get("column"), "kind": {"vin": "VIN", "phone": "Số điện thoại"}.get(x.get("kind"))}
+        fill = {"column": x.get("column"), "kind": {"vin": "VIN", "phone": "phone number"}.get(x.get("kind"))}
         if kind == "raw_identifier":
             links = [l for l in vin["linkage"] if l["column"] == x["column"] and l["kind"] == x["kind"]]
-            ev.append(f"{len(f['evidence'])} dòng chứa giá trị thô, thuộc {len(links)} giá trị khác nhau.")
+            ev.append(f"{len(f['evidence'])} rows contain a raw value, {len(links)} distinct values in total.")
             if links:
                 top = max(links, key=lambda l: l["linked_clips"])
-                # không in cả dạng che (098*****37): phần bị che của SĐT chỉ còn 1e5 khả năng
-                ev.append(f"Nặng nhất: một giá trị kéo theo {top['linked_clips']} clip "
-                          f"của {top['linked_trips']} chuyến.")
+                # do not even print the masked form (098*****37): it leaves only 1e5 candidate phones
+                ev.append(f"Worst case: one value exposes {top['linked_clips']} clips "
+                          f"from {top['linked_trips']} trips.")
         elif kind == "weak_token":
-            ev.append(f"Token = `{x['prefix']}` + {x['hex_len']} ký tự đầu của {x['algo']}, không salt; "
-                      f"xác nhận bằng {x['confirmed_by']} dòng có giá trị thô.")
+            ev.append(f"Token = `{x['prefix']}` + first {x['hex_len']} hex characters of {x['algo']}, unsalted; "
+                      f"confirmed by {x['confirmed_by']} rows holding a raw value.")
             if x["column"] == "vehicle_token":
-                ev.append(f"Có danh sách VIN thì khớp được {rr['before']['tokens_matched_by_vin_list']}/{n} xe.")
+                ev.append(f"A VIN list matches {rr['before']['tokens_matched_by_vin_list']}/{n} vehicles.")
             if x["column"] == "driver_token" and "dictionary_attack" in vin:
                 d = vin["dictionary_attack"]
-                ev.append(f"Dò hết {d['space']:,} số điện thoại mất khoảng "
-                          f"{d['est_minutes_single_core_python']} phút trên 1 nhân CPU (ước lượng từ tốc độ đo được).")
+                ev.append(f"Trying all {d['space']:,} phone numbers takes about "
+                          f"{d['est_minutes_single_core_python']} minutes on 1 CPU core (estimated from the measured rate).")
         elif kind == "trip_edge":
-            ev.append(f"{len(f['evidence'])} clip bằng chứng, cách đầu/cuối chuyến tối đa "
-                      f"{x['max_seconds_from_edge']} giây.")
-            ev.append(f"Riêng các clip này đủ lộ nhà của {rr['before']['homes_by_edge_clips']}/{n} xe.")
+            ev.append(f"{len(f['evidence'])} evidence clips, at most {x['max_seconds_from_edge']} seconds "
+                      "from a trip end.")
+            ev.append(f"These clips alone reveal the homes of {rr['before']['homes_by_edge_clips']}/{n} vehicles.")
         elif kind == "linkable_trips":
-            ev.append(f"Sau khi đã chặn clip đầu/cuối, vẫn tìm ra nhà của "
-                      f"{rr['after_gate']['homes_by_token_linking']}/{n} xe.")
+            ev.append(f"After trip-end clips are blocked, the homes of "
+                      f"{rr['after_gate']['homes_by_token_linking']}/{n} vehicles are still found.")
         out.append({**f, **TEXT[kind], "title": TEXT[kind]["title"].format(**fill),
                     "evidence_text": ev, "rule": by_name.get(f["name"])})
     left = rr["after_gate_and_token_rotation"]["homes_by_location_only"]
     if left:
         out.append({"name": "location_only", "type": "location_only", "severity": "medium", "evidence": [],
                     **TEXT["location_only"], "rule": None,
-                    "evidence_text": [f"Sau khi áp luật và đổi token theo chuyến, vẫn tìm ra nhà của {left}/{n} xe."]})
+                    "evidence_text": [f"With rules applied and tokens rotated per trip, the homes of {left}/{n} "
+                                      "vehicles are still found."]})
     out.sort(key=lambda f: ORDER.index(f["severity"]))
     for i, f in enumerate(out, 1):
         f["id"] = f"RG-{i:02d}"
@@ -134,8 +139,8 @@ def build_findings(df: pd.DataFrame, vin: dict, gps: dict, rules: dict) -> list[
 
 def status(f: dict) -> str:
     if f["rule"] is None:
-        return "Giảm được, chưa hết"
-    return "Có luật chặn" if f["rule"]["level"] == "gate" else "Cần sửa pipeline"
+        return REDUCED
+    return BLOCKED if f["rule"]["level"] == "gate" else FIX_PIPELINE
 
 
 def table(head: list[str], rows: list[list]) -> str:
@@ -150,96 +155,96 @@ def render(df: pd.DataFrame, vin: dict, gps: dict, rules: dict, manual: pd.DataF
     n, b, g, t = rr["vehicles"], rr["before"], rr["after_gate"], rr["after_gate_and_token_rotation"]
     count = {s: sum(f["severity"] == s for f in fs) for s in SEVERITY}
     out = [
-        "# Báo cáo pentest: manifest dữ liệu xe tự lái (RedGate)",
-        f"Ngày {today:%d/%m/%Y}. **Dữ liệu giả lập**, không thuộc hãng xe nào.",
-        "## 1. Tóm tắt",
-        f"Chỉ với quyền đọc manifest ({len(df):,} clip, {n} xe), kẻ tấn công tìm được nhà của "
-        f"**{b['homes_by_token_linking']}/{n} xe** và {b['raw_identifiers']} dòng chứa VIN hoặc số điện thoại thô.",
-        f"Có {len(fs)} phát hiện: " + ", ".join(f"{c} mức {SEVERITY[s].lower()}" for s, c in count.items() if c) + ".",
-        f"Luật tự sinh loại {b['rows'] - g['rows']} dòng và đưa số định danh thô còn {g['raw_identifiers']}. "
-        f"Nhưng chặn từng dòng không sửa được lỗi thiết kế: sau khi chặn vẫn lộ nhà "
-        f"{g['homes_by_token_linking']}/{n} xe, và sau khi đổi cả token vẫn lộ {t['homes_by_location_only']}/{n} "
-        "xe nếu chỉ dùng vị trí.",
-        table(["Mã", "Phát hiện", "Mức độ", "Trạng thái"],
+        "# Pentest report: autonomous-vehicle data manifest (RedGate)",
+        f"{today.isoformat()}. **Synthetic data**, not from any manufacturer.",
+        "## 1. Summary",
+        f"With read access to the manifest alone ({len(df):,} clips, {n} vehicles), an attacker finds the homes of "
+        f"**{b['homes_by_token_linking']}/{n} vehicles** and {b['raw_identifiers']} rows with raw VINs or phone numbers.",
+        f"{len(fs)} findings: " + ", ".join(f"{c} {SEVERITY[s].lower()}" for s, c in count.items() if c) + ".",
+        f"The generated rules remove {b['rows'] - g['rows']} rows and bring raw identifiers down to {g['raw_identifiers']}. "
+        f"But blocking rows does not fix design flaws: after blocking, {g['homes_by_token_linking']}/{n} homes are "
+        f"still exposed, and even with rotated tokens {t['homes_by_location_only']}/{n} are exposed by location alone.",
+        table(["ID", "Finding", "Severity", "Status"],
               [[f["id"], f["title"], SEVERITY[f["severity"]], status(f)] for f in fs]),
-        "## 2. Phạm vi và cách làm",
-        f"- Đối tượng: `{source}`, SHA-256 `{sha256}`.\n"
-        "- Giả định: kẻ tấn công đọc được manifest, không có video/lidar và không có khóa nội bộ.\n"
-        "- Các bước: phân loại cột, dò định danh thô và bẻ token (`vin_probe`), tìm nhà từ GPS "
-        "(`reident_gps`), sinh luật, áp luật rồi tấn công lại.\n"
-        f"- Một nhà được tính là bị lộ khi điểm tìm ra cách nhà thật không quá {gps['radius_m']:.0f} m.\n"
-        "- Mức **Cao**: lộ từ chính giá trị được ghi trong manifest, chỉ cần đối chiếu đơn giản. "
-        "Mức **Trung bình**: phải ngoại suy vị trí không có trong manifest.",
-        "Cột nhạy cảm (phân loại bằng heuristic):",
+        "## 2. Scope and method",
+        f"- Target: `{source}`, SHA-256 `{sha256}`.\n"
+        "- Assumption: the attacker can read the manifest, but has no video/lidar and no internal keys.\n"
+        "- Steps: classify columns, find raw identifiers and break tokens (`vin_probe`), locate homes from GPS "
+        "(`reident_gps`), generate rules, apply them, then attack again.\n"
+        f"- A home counts as exposed when a located place is within {gps['radius_m']:.0f} m of it.\n"
+        "- **High**: leaks from values written in the manifest, needing only simple matching. "
+        "**Medium**: requires extrapolating positions that are not in the manifest.",
+        "Sensitive columns (heuristic classification):",
     ]
     cats: dict[str, list[str]] = {}
     for c in classify_heuristic(df):
         cats.setdefault(c["category"], []).append(f"`{c['column']}`")
-    out.append(table(["Nhóm", "Cột"], [[v, ", ".join(cats[k])] for k, v in CATEGORY.items() if k in cats]))
+    out.append(table(["Group", "Columns"], [[v, ", ".join(cats[k])] for k, v in CATEGORY.items() if k in cats]))
 
-    out.append("## 3. Chi tiết phát hiện")
+    out.append("## 3. Findings")
     for f in fs:
         out.append(f"### {f['id']}. {f['title']}")
-        lines = [f"- **Mức độ:** {SEVERITY[f['severity']]}. **Trạng thái:** {status(f)}.",
-                 f"- **Phân loại:** {', '.join(CWE[c] for c in f['cwe'])}.",
-                 f"- **Bằng chứng:** {' '.join(f['evidence_text'])}"]
+        lines = [f"- **Severity:** {SEVERITY[f['severity']]}. **Status:** {status(f)}.",
+                 f"- **Weakness:** {', '.join(CWE[c] for c in f['cwe'])}.",
+                 f"- **Evidence:** {' '.join(f['evidence_text'])}"]
         if f["evidence"]:
-            lines.append("- **Clip mẫu:** " + ", ".join(f"`{c}`" for c in sorted(f["evidence"])[:3]) + ".")
-        lines += [f"- **Ảnh hưởng:** {f['impact']}", f"- **Khắc phục:** {f['fix']}"]
+            lines.append("- **Sample clips:** " + ", ".join(f"`{c}`" for c in sorted(f["evidence"])[:3]) + ".")
+        lines += [f"- **Impact:** {f['impact']}", f"- **Fix:** {f['fix']}"]
         r = f["rule"]
         if r:
             params = ", ".join(f"{k}={v}" for k, v in r["params"].items())
             v = r["verified"]
-            note = (f"báo nhầm {v['clean_rows_flagged']} dòng trên dữ liệu sạch" if r["level"] == "gate"
-                    else "chỉ cảnh báo, không chặn dòng")
-            lines.append(f"- **Luật:** `{r['template']}({params})`, bắt {v['flagged_rows']} dòng, {note}.")
+            note = (f"{v['clean_rows_flagged']} false alarms on clean data" if r["level"] == "gate"
+                    else "warns only, blocks nothing")
+            lines.append(f"- **Rule:** `{r['template']}({params})`, catches {v['flagged_rows']} rows, {note}.")
         out.append("\n".join(lines))
 
     labels = {
-        "rows": "Số clip còn lại", "raw_identifiers": "Dòng có định danh thô",
-        "tokens_matched_by_vin_list": "Xe khớp được bằng danh sách VIN",
-        "homes_by_edge_clips": "Xe lộ nhà qua clip đầu/cuối chuyến",
-        "homes_by_token_linking": "Xe lộ nhà khi nối chuyến bằng token",
-        "homes_by_location_only": "Xe lộ nhà chỉ bằng vị trí"}
-    out += ["## 4. Tấn công lại sau khi áp luật",
-            table(["Chỉ số", "Trước", "Sau khi chặn dòng", "Thêm đổi token theo chuyến"],
+        "rows": "Clips remaining", "raw_identifiers": "Rows with raw identifiers",
+        "tokens_matched_by_vin_list": "Vehicles matched by a VIN list",
+        "homes_by_edge_clips": "Homes exposed by trip-end clips",
+        "homes_by_token_linking": "Homes exposed by linking trips through tokens",
+        "homes_by_location_only": "Homes exposed by location alone"}
+    out += ["## 4. Attacks rerun after the rules",
+            table(["Metric", "Before", "After blocking rows", "Plus per-trip tokens"],
                   [[label, b[k], g[k], t[k]] for k, label in labels.items()]),
-            "Cột cuối là mô phỏng: token được thay bằng HMAC khóa ngẫu nhiên, khác nhau theo từng chuyến."]
+            "The last column is a simulation: tokens are replaced by HMAC with a random key, different per trip."]
 
     if sweep:
         by = {(r["variant"], r["radius_m"]): r for r in sweep["results"]}
         radii = sorted({r for v, r in by if v == "displaced"})
         pct = lambda x: f"{x:.0%}"  # noqa: E731
-        out += ["### Che vị trí quanh nhà/công ty",
-                f"Đo riêng trên {sweep['vehicles']} xe giả lập. Kẻ tấn công được giả định nối được mọi chuyến của "
-                f"một xe, biết bán kính và đoán tối ưu; trúng khi cách nhà không quá {sweep['hit_m']} m.",
-                table(["Bán kính (m)", "Clip còn vị trí", "Lộ nhà: tâm dịch bí mật", "Lộ nhà: tâm đúng nơi đỗ*"],
+        out += ["### Hiding locations around sensitive places",
+                f"Measured separately on {sweep['vehicles']} synthetic vehicles. The attacker is assumed to link every "
+                f"trip of a vehicle, know the radius and guess optimally; a hit is within {sweep['hit_m']} m of home.",
+                table(["Radius (m)", "Clips keeping location", "Homes exposed: secret displaced center",
+                       "Homes exposed: center on the place*"],
                       [[r, pct(by["displaced", r]["clips_with_location"]), pct(by["displaced", r]["home_rate"]),
                         pct(by["centered", r]["home_rate"])] for r in radii]),
-                "*Cách đơn giản hay dùng, để so sánh: biết bán kính là cộng ngược ra nhà. Clip mất vị trí vẫn được "
-                "phát hành, chỉ bị cắt liên kết với chuyến gốc."]
+                "*The naive approach, for comparison: knowing the radius is enough to work back to the home. Clips that "
+                "lose their location are still released, only unlinked from their trip."]
 
     auto = {r["name"] for r in rules["rules"]}
     rest = manual[~manual["vuln"].isin(auto)]["vuln"].value_counts()
-    out.append("## 5. Vi phạm khác do luật viết tay phát hiện")
+    out.append("## 5. Other violations found by the handwritten rules")
     if len(rest):
-        out += ["Các lỗi này chưa có kịch bản tấn công riêng, nên chưa đánh giá mức độ.",
-                table(["Luật", "Số clip"], [[f"`{k}`", v] for k, v in rest.items()])]
+        out += ["These have no attack scenario yet, so their severity is not rated.",
+                table(["Rule", "Clips"], [[f"`{k}`", v] for k, v in rest.items()])]
     else:
-        out.append("Không có.")
+        out.append("No other violations.")
 
-    todo = {"Có luật chặn": "Bật luật ở cổng nhận dữ liệu và sửa nguồn phát sinh",
-            "Cần sửa pipeline": "Sửa cách tạo token", "Giảm được, chưa hết": "Phát hành bản đã che vị trí, chọn bán kính theo bảng ở mục 4"}
+    todo = {BLOCKED: "Enable the rules at the ingestion gate and fix the source",
+            FIX_PIPELINE: "Change how tokens are created",
+            REDUCED: "Release data with locations hidden; choose the radius from the table in section 4"}
     steps = [(a, [f["id"] for f in fs if status(f) == s]) for s, a in todo.items()]
-    out += ["## 6. Thứ tự xử lý đề xuất",
+    out += ["## 6. Recommended order of work",
             "\n".join(f"{i}. {a} ({', '.join(ids)})." for i, (a, ids) in
                       enumerate([s for s in steps if s[1]], 1)),
-            "## 7. Giới hạn",
-            "- Dữ liệu giả lập và lộ trình là đường thẳng, nên tỉ lệ lộ nhà cao hơn thực tế. Cần đo lại "
-            "trên dữ liệu lái xe thật trước khi dùng con số này để quyết định.\n"
-            "- Mới có 2 kịch bản tấn công trên metadata. Chưa kiểm tra nội dung ảnh/lidar, quyền truy cập "
-            "bucket hay API.\n"
-            "- \"Có luật chặn\" nghĩa là luật đã được kiểm chứng trên dữ liệu thử, không phải đã triển khai."]
+            "## 7. Limitations",
+            "- The data is synthetic and routes are straight lines, so home exposure is higher than in reality. "
+            "Measure again on real driving data before basing decisions on these numbers.\n"
+            "- Only 2 attack scenarios, on metadata. Image/lidar content, bucket permissions and APIs were not tested.\n"
+            f"- \"{BLOCKED}\" means the rule was verified on test data, not that it is deployed."]
     return "\n\n".join(out) + "\n"
 
 
@@ -250,7 +255,7 @@ def main() -> None:
     ap.add_argument("--gps", type=Path, default=Path("reports/attacks/reident_gps.json"))
     ap.add_argument("--rules", type=Path, default=Path("rules/generated_rules.json"))
     ap.add_argument("--sweep", type=Path, default=Path("docs/privacy_sweep.json"),
-                    help="kết quả agent.privacy_sweep (không có thì bỏ qua mục này)")
+                    help="agent.privacy_sweep results (section skipped if missing)")
     ap.add_argument("--out", type=Path, default=Path("docs/pentest_report.md"))
     args = ap.parse_args()
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -260,13 +265,13 @@ def main() -> None:
     try:
         check_fresh(df, vin, gps, rules)
     except ValueError as e:
-        sys.exit(f"Số liệu không khớp: {e}. Hãy chạy lại 2 attack và rulegen trên manifest này.")
+        sys.exit(f"Stale results: {e}. Rerun both attacks and rulegen on this manifest.")
     text = render(df, vin, gps, rules, run_manual_rules(args.manifest), args.manifest.as_posix(),
                   hashlib.sha256(args.manifest.read_bytes()).hexdigest(), date.today(),
                   load(args.sweep) if args.sweep.exists() else None)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(text, encoding="utf-8")
-    print(f"Đã ghi báo cáo -> {args.out}")
+    print(f"Report written -> {args.out}")
 
 
 if __name__ == "__main__":

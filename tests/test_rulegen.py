@@ -32,7 +32,7 @@ def _finding(data, name):
 
 
 def test_rules_generalize_to_unseen_manifest(rules):
-    """Luật học từ seed 5 phải bắt hết 3 lỗ hổng tương ứng trên manifest khác hoàn toàn."""
+    """Rules learned from seed 5 must catch all 3 matching vulnerabilities on an unseen manifest."""
     df, truth = generate(rows=2000, vuln_rate=0.2, seed=321)
     names = {"raw_vin", "raw_driver_id", "trip_edge_not_trimmed"}
     s = score(run_rules(df, rules), truth[truth["vuln"].isin(names)])
@@ -48,7 +48,7 @@ def test_gate_removes_direct_leaks_but_not_design_flaws(data, rules):
     assert rr["before"]["raw_identifiers"] > 0
     assert rr["after_gate"]["raw_identifiers"] == 0
     assert rr["after_gate"]["homes_by_edge_clips"] == 0
-    assert rr["after_gate"]["tokens_matched_by_vin_list"] == FLEET  # gate không sửa được token yếu
+    assert rr["after_gate"]["tokens_matched_by_vin_list"] == FLEET  # gate rules cannot fix weak tokens
     assert rr["after_gate_and_token_rotation"]["tokens_matched_by_vin_list"] == 0
 
 
@@ -79,7 +79,7 @@ def test_llm_gets_feedback_then_succeeds(data):
 
     def llm(prompt):
         prompts.append(prompt)
-        cut = 600 if len(prompts) == 1 else 120  # 600s chặn nhầm cả dữ liệu sạch
+        cut = 600 if len(prompts) == 1 else 120  # 600s also blocks clean data
         return json.dumps({"template": "trip_edge_trim", "params": {"cut_s": cut}, "reason": "x"})
 
     r = rulegen.make_rule(f, df, clean, llm)

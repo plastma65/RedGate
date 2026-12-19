@@ -1,17 +1,17 @@
-"""Đo đánh đổi của vùng che: bán kính bao nhiêu thì nhà hết lộ, và mất vị trí của bao nhiêu clip.
+"""Measure the protected-zone trade-off: which radius hides homes, and how many clips lose location.
 
-Kẻ tấn công được cho lợi thế tối đa, nên kết quả là cận trên trong mô hình này:
-  - nối được mọi chuyến của cùng một xe (coi như việc đổi token đã bị vượt qua)
-  - biết cách phòng thủ và bán kính R
-  - được chọn khoảng cộng thêm d cho tỉ lệ trúng cao nhất
+The attacker gets every advantage, so the result is an upper bound within this model:
+  - can link all trips of one vehicle (as if token rotation had been defeated)
+  - knows the defence and the radius R
+  - may pick the extension distance d that gives the best hit rate
 
-Hai cách tấn công:
-  timing    ngoại suy theo trip_offset_s (reident_gps), chỉ dùng được khi còn cột thời gian
-  boundary  lấy điểm ngoài cùng của các clip còn lại trên trục nhà-công ty rồi cộng thêm d
+Two attacks:
+  timing    extrapolate on trip_offset_s (reident_gps); needs the timing columns
+  boundary  take the outermost remaining clips along the home-work axis and extend by d
 
-Đo trên nhiều đội xe sinh từ seed khác nhau, vì 20 xe là quá ít để so sánh.
+Measured on many fleets from different seeds, because 20 vehicles are too few to compare settings.
 
-Chạy:  python -m agent.privacy_sweep
+Run:  python -m agent.privacy_sweep
 """
 from __future__ import annotations
 
@@ -30,12 +30,12 @@ from redgate.sanitize import METERS_PER_DEG, as_places, in_zone
 
 HIT_M = 300
 STEP_M = 100
-# tên -> (dịch tâm vùng che?, giữ cột thời gian?)
+# name -> (displace the zone center?, keep the timing columns?)
 VARIANTS = {"centered_with_timing": (False, True), "centered": (False, False), "displaced": (True, False)}
 
 
 def home_errors(df: pd.DataFrame, vehicles: pd.DataFrame, extend: np.ndarray) -> np.ndarray:
-    """Ma trận (xe, d): khoảng cách từ dự đoán gần nhất tới nhà thật; inf nếu không đoán được."""
+    """Matrix (vehicle, d): distance from the closest guess to the true home; inf if no guess."""
     err = np.full((len(vehicles), len(extend)), np.inf)
     groups = dict(tuple(df.groupby("vehicle_token")))
     for i, v in enumerate(vehicles.itertuples()):
@@ -90,7 +90,7 @@ def sweep(radii: list[int], seeds: list[int], rows: int = 5000, fleet: int = 20)
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--radii", default="0,300,500,1000,1500,2000,3000")
-    ap.add_argument("--worlds", type=int, default=15, help="số đội xe (mỗi đội 20 xe)")
+    ap.add_argument("--worlds", type=int, default=15, help="number of fleets (20 vehicles each)")
     ap.add_argument("--out", type=Path, default=Path("docs/privacy_sweep.json"))
     args = ap.parse_args()
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -99,8 +99,8 @@ def main() -> None:
     res = sweep(radii, list(range(1000, 1000 + args.worlds)))
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(res, indent=2), encoding="utf-8")
-    print(f"{res['vehicles']} xe, trúng = cách nhà <= {HIT_M} m -> {args.out}")
-    print(f"{'cách che':<22}{'R (m)':>7}{'còn vị trí':>14}{'nhà bị lộ':>11}   cách tấn công tốt nhất")
+    print(f"{res['vehicles']} vehicles, hit = within {HIT_M} m of home -> {args.out}")
+    print(f"{'zone':<22}{'R (m)':>7}{'has location':>14}{'homes found':>13}   best attack")
     for x in res["results"]:
         best = max(x["by_attack"], key=x["by_attack"].get)
         extra = f" (d={x['best_extend_m']} m)" if best == "boundary" else ""

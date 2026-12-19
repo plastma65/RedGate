@@ -1,5 +1,4 @@
 pandas>=2.2
 pandera>=0.24
 pytest>=8
-# tuần 3: great_expectations>=1.0
-# tuần 2: ollama hoặc openai / anthropic
+# optional: a local Ollama server for --backend ollama (no Python package needed)

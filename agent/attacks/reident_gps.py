@@ -1,20 +1,20 @@
-"""Attack: tìm nhà / nơi làm việc của từng xe từ GPS đầu-cuối chuyến.
+"""Attack: locate each vehicle's home / workplace from GPS at the ends of its trips.
 
-Kẻ tấn công gom clip theo trip_id, lấy "điểm neo" ở đầu và cuối mỗi chuyến, rồi gom cụm các
-điểm neo của cùng một xe. Cụm lặp lại qua >= 2 chuyến gần như chắc chắn là nhà hoặc công ty.
+The attacker groups clips by trip_id, takes "anchor points" at the start and end of every trip, then
+clusters the anchors of one vehicle. A cluster seen in >= 2 trips is almost certainly home or work.
 
-Hai cách lấy điểm neo:
-  edge         clip nằm trong vùng đầu/cuối chuyến chưa cắt (offset < 120s hoặc > duration-120s):
-               tọa độ clip chính là điểm neo -> bằng chứng mạnh, severity high.
-  extrapolate  chuyến đã cắt đúng luật vẫn lộ: hồi quy tuyến tính vị trí theo offset/duration
-               rồi ngoại suy về 0 và 1. Cho thấy chỉ cắt 2 phút đầu/cuối là chưa đủ.
-               Lưu ý: lộ trình giả lập là đường thẳng nên cách này lạc quan hơn thực tế
-               (đường thật cong, cần map-matching).
+Two ways to get anchors:
+  edge         clips inside the untrimmed start/end window (offset < 120s or > duration-120s):
+               the clip position is the anchor itself -> strong evidence, severity high.
+  extrapolate  correctly trimmed trips still leak: fit position linearly against offset/duration
+               and extrapolate to 0 and 1. Shows that trimming 2 minutes is not enough.
+               Note: synthetic routes are straight lines, so this is more optimistic than reality
+               (real roads bend and need map matching).
 
-Xe được xác định theo vehicle_token phổ biến nhất trong chuyến (dòng bị lộ VIN thô vẫn
-được gán đúng xe nhờ trip_id).
+A trip's vehicle is its most common vehicle_token, so rows leaking a raw VIN are still assigned to
+the right vehicle through trip_id.
 
-Chạy:
+Run:
   python -m agent.attacks.reident_gps data/manifest.csv --vehicles data/vehicles.csv
   python -m agent.attacks.reident_gps data/manifest.csv --methods edge --vehicles data/vehicles.csv
 """
@@ -34,14 +34,14 @@ METERS_PER_DEG = 111_320
 
 
 def distance_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    """Khoảng cách xấp xỉ (equirectangular), đủ chính xác ở cự ly vài km."""
+    """Approximate distance (equirectangular), accurate enough within a few km."""
     dy = (lat2 - lat1) * METERS_PER_DEG
     dx = (lon2 - lon1) * METERS_PER_DEG * math.cos(math.radians((lat1 + lat2) / 2))
     return math.hypot(dx, dy)
 
 
 def trip_entities(df: pd.DataFrame, entity_col: str) -> pd.Series:
-    """trip_id -> thực thể (giá trị phổ biến nhất của entity_col trong chuyến)."""
+    """trip_id -> entity (most common value of entity_col within the trip)."""
     return df.groupby("trip_id")[entity_col].agg(lambda s: s.mode().iat[0])
 
 
@@ -71,8 +71,8 @@ def anchors(df: pd.DataFrame, entity_col: str = "vehicle_token", cut: int = EDGE
 
 
 def cluster(points: list[dict], radius_m: float) -> list[list[dict]]:
-    """Gom cụm tham lam: điểm vào cụm đầu tiên có tâm cách <= radius_m, không thì mở cụm mới.
-    Điểm edge xếp trước để tâm cụm bám theo bằng chứng chính xác nhất."""
+    """Greedy clustering: a point joins the first cluster whose center is <= radius_m away,
+    otherwise it opens a new one. Edge points go first so centers follow the most precise evidence."""
     clusters: list[list[dict]] = []
     centers: list[tuple[float, float]] = []
     for p in sorted(points, key=lambda p: p["method"] != "edge"):
@@ -91,7 +91,7 @@ def cluster(points: list[dict], radius_m: float) -> list[list[dict]]:
 def attack(df: pd.DataFrame, entity_col: str = "vehicle_token", cut: int = EDGE_CUT_S,
            methods: tuple[str, ...] = ("edge", "extrapolate"), radius_m: float = 300,
            min_trips: int = 2) -> list[dict]:
-    """Trả về danh sách địa điểm lặp lại (nghi là nhà/công ty) theo từng thực thể."""
+    """Return the recurring places (likely home/work) of every entity."""
     by_entity: dict[str, list[dict]] = {}
     for a in anchors(df, entity_col, cut, methods):
         by_entity.setdefault(a["entity"], []).append(a)
@@ -117,7 +117,7 @@ def attack(df: pd.DataFrame, entity_col: str = "vehicle_token", cut: int = EDGE_
 
 
 def evaluate(places: list[dict], vehicles: pd.DataFrame, hit_m: float = 300) -> dict:
-    """So với nhà/công ty thật trong data/vehicles.csv (khớp theo vehicle_token)."""
+    """Compare with the true homes/workplaces in data/vehicles.csv (matched by vehicle_token)."""
     truth = vehicles.set_index("vehicle_token")
     hits, homes, any_found = 0, set(), set()
     for p in places:
@@ -150,12 +150,12 @@ def evaluate(places: list[dict], vehicles: pd.DataFrame, hit_m: float = 300) -> 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("manifest", type=Path)
-    ap.add_argument("--entity", default="vehicle_token", help="cột định danh xe/người")
+    ap.add_argument("--entity", default="vehicle_token", help="column identifying the vehicle/person")
     ap.add_argument("--methods", default="edge,extrapolate")
-    ap.add_argument("--cut", type=int, default=EDGE_CUT_S, help="số giây đầu/cuối chuyến phải bị cắt")
-    ap.add_argument("--radius", type=float, default=300, help="bán kính gom cụm (m)")
+    ap.add_argument("--cut", type=int, default=EDGE_CUT_S, help="seconds that must be trimmed at each trip end")
+    ap.add_argument("--radius", type=float, default=300, help="clustering radius (m)")
     ap.add_argument("--min-trips", type=int, default=2)
-    ap.add_argument("--vehicles", type=Path, help="data/vehicles.csv để chấm điểm")
+    ap.add_argument("--vehicles", type=Path, help="data/vehicles.csv, used for scoring")
     ap.add_argument("--out", type=Path, default=Path("reports/attacks/reident_gps.json"))
     args = ap.parse_args()
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -175,16 +175,16 @@ def main() -> None:
     n_ent = len({p["entity"] for p in places})
     high = sum(p["severity"] == "high" for p in places)
     print(f"reident_gps methods={','.join(methods)} -> {args.out}")
-    print(f"{len(places)} địa điểm lặp lại trên {n_ent} xe ({high} high / {len(places) - high} medium)")
+    print(f"{len(places)} recurring places across {n_ent} vehicles ({high} high / {len(places) - high} medium)")
     for p in places[:8]:
         m = p.get("match")
         tag = f"  ~ {m['place']} {m['error_m']}m" if m else ""
         print(f"  {p['entity'][:20]:<20} ({p['lat']:.4f}, {p['lon']:.4f}) "
-              f"{p['n_trips']:>2} chuyến {'+'.join(p['methods']):<17}{tag}")
+              f"{p['n_trips']:>2} trips {'+'.join(p['methods']):<17}{tag}")
     if "eval" in result:
         e = result["eval"]
-        print(f"\nplace_precision={e['place_precision']}  nhà bị lộ: {e['vehicles_home_located']}/"
-              f"{e['vehicles']} xe (home_rate={e['home_rate']})  sai số trung vị={e['median_error_m']}m")
+        print(f"\nplace_precision={e['place_precision']}  homes exposed: {e['vehicles_home_located']}/"
+              f"{e['vehicles']} vehicles (home_rate={e['home_rate']})  median error={e['median_error_m']}m")
 
 
 if __name__ == "__main__":
