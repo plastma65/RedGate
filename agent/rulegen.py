@@ -16,7 +16,6 @@ Chạy (cần chạy 2 attack trước):
 from __future__ import annotations
 
 import argparse
-import hmac
 import json
 import math
 import os
@@ -30,6 +29,7 @@ import pandas as pd
 from agent.attacks import reident_gps, vin_probe
 from agent.recon import call_ollama
 from redgate.gen_manifest import generate
+from redgate.sanitize import rotate_tokens
 from redgate.rule_templates import TEMPLATES, RuleError, check_spec, param_options, run_rules
 
 SYSTEM_PROMPT = (
@@ -207,15 +207,6 @@ def homes_located(df: pd.DataFrame, vehicles: pd.DataFrame, methods: tuple[str, 
                    for p in places) for v in vehicles.itertuples())
 
 
-def rotate_tokens(df: pd.DataFrame) -> pd.DataFrame:
-    """Mô phỏng cách sửa lỗi thiết kế: token = HMAC(khóa bí mật, token cũ + trip_id)."""
-    key, out = secrets.token_bytes(32), df.copy()
-    for col in ("vehicle_token", "driver_token"):
-        out[col] = ["tok_" + hmac.new(key, f"{v}|{t}".encode(), "sha256").hexdigest()[:16]
-                    for v, t in zip(df[col], df["trip_id"])]
-    return out
-
-
 def measure(df: pd.DataFrame, vehicles: pd.DataFrame) -> dict:
     known = set(vehicles["vehicle_token"])  # = hash tính lại được từ danh sách VIN bên ngoài
     return {
@@ -233,7 +224,7 @@ def residual_risk(df: pd.DataFrame, rules: list[dict], vehicles: pd.DataFrame) -
     gated = df[~df["clip_id"].isin(bad)].reset_index(drop=True)
     return {"vehicles": len(vehicles), "before": measure(df, vehicles),
             "after_gate": measure(gated, vehicles),
-            "after_gate_and_token_rotation": measure(rotate_tokens(gated), vehicles)}
+            "after_gate_and_token_rotation": measure(rotate_tokens(gated, secrets.token_bytes(32)), vehicles)}
 
 
 # ---------------------------------------------------------------- CLI

@@ -57,7 +57,28 @@ Chạy lại attack sau khi áp luật (20 xe):
 | Nhà lộ chỉ bằng vị trí, không cần token* | 20 | 20 | **20** |
 
 Giới hạn: luật sinh ra chỉ phủ 3/12 lỗ hổng, vì hiện mới có 2 attack. Đổi token cũng chưa đủ, còn phải
-làm mờ vị trí quanh nhà/công ty (*lộ trình giả lập là đường thẳng nên con số này lạc quan cho kẻ tấn công).
+che vị trí quanh nhà/công ty, xem mục dưới (*lộ trình giả lập là đường thẳng nên con số này lạc quan cho kẻ tấn công).
+
+### Phát hành bản an toàn — che vị trí
+
+```powershell
+$env:REDGATE_KEY = "<chuỗi bí mật, ít nhất 16 ký tự, dùng lại cho mọi lần phát hành>"
+python -m redgate.sanitize data/manifest.csv --places data/vehicles.csv --rules rules/generated_rules.json --radius 2000
+python -m agent.privacy_sweep   # đo lại bảng dưới, khoảng 1 phút
+```
+
+`--places` là CSV nội bộ `vehicle_token, lat, lon`, mỗi dòng một địa điểm cần che. Clip trong vùng che vẫn
+được phát hành nhưng mất vị trí và không nối được về chuyến gốc; thêm `--drop` để bỏ hẳn.
+
+| Bán kính | Clip còn vị trí | Lộ nhà, tâm vùng dịch bí mật | Lộ nhà, tâm đúng nơi đỗ |
+|---|---|---|---|
+| 500 m | 86% | 68% | 93% |
+| 1000 m | 71% | 38% | 89% |
+| 2000 m (mặc định) | 46% | 21% | 68% |
+| 3000 m | 30% | 13% | 40% |
+
+Đo trên 300 xe giả lập, kẻ tấn công biết cách phòng thủ và nối được mọi chuyến. Chưa kiểm chứng trên dữ liệu
+thật; cũng không che được nội dung ảnh/lidar.
 
 ### Báo cáo pentest
 
@@ -75,12 +96,14 @@ redgate/
   gen_manifest.py          # sinh manifest (đội xe có nhà/công ty) + cài 12 loại lỗ hổng
   schemas/manifest_schema.py  # luật Pandera, tên check = tên lỗ hổng
   rule_templates.py        # thư viện template luật cho agent chọn
+  sanitize.py              # tạo bản phát hành: che vị trí, cắt liên kết, đổi token
   validate.py              # chạy luật (viết tay hoặc --rules), xuất findings, chấm recall/precision
 agent/
   recon.py                 # phân loại cột nhạy cảm (heuristic / LLM qua Ollama)
   attacks/reident_gps.py   # tìm nhà/công ty từ GPS đầu-cuối chuyến
   attacks/vin_probe.py     # dò VIN/SĐT thô, bẻ token không salt
   rulegen.py               # finding -> luật đã kiểm chứng, đo phần còn lộ
+  privacy_sweep.py         # đo bán kính che so với tỉ lệ lộ nhà
   report.py                # gộp kết quả thành báo cáo pentest
 rules/generated_rules.json # luật do rulegen sinh ra
 tests/

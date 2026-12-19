@@ -60,8 +60,8 @@ TEXT = {
         "title": "Vị trí vẫn lộ nhà khi không dùng token", "cwe": ["1230"],
         "impact": "Chỉ gom cụm điểm đầu/cuối ngoại suy theo địa lý, không cần biết xe nào, vẫn ra vị "
                   "trí nhà. Đổi token không chặn được cách này.",
-        "fix": "Làm mờ hoặc bỏ clip trong một bán kính quanh điểm đầu/cuối chuyến (theo khoảng cách, "
-               "không theo thời gian), làm thô `trip_offset_s`, rồi đo lại bằng chính attack này."},
+        "fix": "Phát hành bản đã qua `redgate.sanitize`: xóa vị trí trong vùng che quanh nhà/công ty, tâm "
+               "vùng bị dịch bằng khóa bí mật, và bỏ `trip_offset_s`, `trip_duration_s`."},
 }
 
 
@@ -134,7 +134,7 @@ def build_findings(df: pd.DataFrame, vin: dict, gps: dict, rules: dict) -> list[
 
 def status(f: dict) -> str:
     if f["rule"] is None:
-        return "Chưa có biện pháp"
+        return "Giảm được, chưa hết"
     return "Có luật chặn" if f["rule"]["level"] == "gate" else "Cần sửa pipeline"
 
 
@@ -145,7 +145,7 @@ def table(head: list[str], rows: list[list]) -> str:
 
 
 def render(df: pd.DataFrame, vin: dict, gps: dict, rules: dict, manual: pd.DataFrame,
-           source: str, sha256: str, today: date) -> str:
+           source: str, sha256: str, today: date, sweep: dict | None = None) -> str:
     fs, rr = build_findings(df, vin, gps, rules), rules["residual_risk"]
     n, b, g, t = rr["vehicles"], rr["before"], rr["after_gate"], rr["after_gate_and_token_rotation"]
     count = {s: sum(f["severity"] == s for f in fs) for s in SEVERITY}
@@ -206,6 +206,19 @@ def render(df: pd.DataFrame, vin: dict, gps: dict, rules: dict, manual: pd.DataF
                   [[label, b[k], g[k], t[k]] for k, label in labels.items()]),
             "Cột cuối là mô phỏng: token được thay bằng HMAC khóa ngẫu nhiên, khác nhau theo từng chuyến."]
 
+    if sweep:
+        by = {(r["variant"], r["radius_m"]): r for r in sweep["results"]}
+        radii = sorted({r for v, r in by if v == "displaced"})
+        pct = lambda x: f"{x:.0%}"  # noqa: E731
+        out += ["### Che vị trí quanh nhà/công ty",
+                f"Đo riêng trên {sweep['vehicles']} xe giả lập. Kẻ tấn công được giả định nối được mọi chuyến của "
+                f"một xe, biết bán kính và đoán tối ưu; trúng khi cách nhà không quá {sweep['hit_m']} m.",
+                table(["Bán kính (m)", "Clip còn vị trí", "Lộ nhà: tâm dịch bí mật", "Lộ nhà: tâm đúng nơi đỗ*"],
+                      [[r, pct(by["displaced", r]["clips_with_location"]), pct(by["displaced", r]["home_rate"]),
+                        pct(by["centered", r]["home_rate"])] for r in radii]),
+                "*Cách đơn giản hay dùng, để so sánh: biết bán kính là cộng ngược ra nhà. Clip mất vị trí vẫn được "
+                "phát hành, chỉ bị cắt liên kết với chuyến gốc."]
+
     auto = {r["name"] for r in rules["rules"]}
     rest = manual[~manual["vuln"].isin(auto)]["vuln"].value_counts()
     out.append("## 5. Vi phạm khác do luật viết tay phát hiện")
@@ -216,7 +229,7 @@ def render(df: pd.DataFrame, vin: dict, gps: dict, rules: dict, manual: pd.DataF
         out.append("Không có.")
 
     todo = {"Có luật chặn": "Bật luật ở cổng nhận dữ liệu và sửa nguồn phát sinh",
-            "Cần sửa pipeline": "Sửa cách tạo token", "Chưa có biện pháp": "Thiết kế cách làm mờ vị trí và đo lại"}
+            "Cần sửa pipeline": "Sửa cách tạo token", "Giảm được, chưa hết": "Phát hành bản đã che vị trí, chọn bán kính theo bảng ở mục 4"}
     steps = [(a, [f["id"] for f in fs if status(f) == s]) for s, a in todo.items()]
     out += ["## 6. Thứ tự xử lý đề xuất",
             "\n".join(f"{i}. {a} ({', '.join(ids)})." for i, (a, ids) in
@@ -236,6 +249,8 @@ def main() -> None:
     ap.add_argument("--vin", type=Path, default=Path("reports/attacks/vin_probe.json"))
     ap.add_argument("--gps", type=Path, default=Path("reports/attacks/reident_gps.json"))
     ap.add_argument("--rules", type=Path, default=Path("rules/generated_rules.json"))
+    ap.add_argument("--sweep", type=Path, default=Path("docs/privacy_sweep.json"),
+                    help="kết quả agent.privacy_sweep (không có thì bỏ qua mục này)")
     ap.add_argument("--out", type=Path, default=Path("docs/pentest_report.md"))
     args = ap.parse_args()
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -247,7 +262,8 @@ def main() -> None:
     except ValueError as e:
         sys.exit(f"Số liệu không khớp: {e}. Hãy chạy lại 2 attack và rulegen trên manifest này.")
     text = render(df, vin, gps, rules, run_manual_rules(args.manifest), args.manifest.as_posix(),
-                  hashlib.sha256(args.manifest.read_bytes()).hexdigest(), date.today())
+                  hashlib.sha256(args.manifest.read_bytes()).hexdigest(), date.today(),
+                  load(args.sweep) if args.sweep.exists() else None)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(text, encoding="utf-8")
     print(f"Đã ghi báo cáo -> {args.out}")
