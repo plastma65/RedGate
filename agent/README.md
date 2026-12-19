@@ -7,6 +7,6 @@ Chỗ để xây AI Agent. Gợi ý các module:
 - [x] `attacks/reident_gps.py` — gom clip theo `trip_id`, lấy điểm gần đầu/cuối chuyến, xem có cụm lặp lại (nhà/công ty) không.
 - [x] `attacks/vin_probe.py` — dò các cột ID có khớp định dạng VIN / số điện thoại không.
 - [x] `rulegen.py` — từ finding, cho LLM **chọn template luật** (không viết code tự do) + điền tham số -> sinh check Pandera/GX.
-- [ ] `report.py` — xuất báo cáo pentest: finding, mức độ, bằng chứng, khắc phục.
+- [x] `report.py` — xuất báo cáo pentest: finding, mức độ, bằng chứng, khắc phục.
 
 Vòng lặp: recon -> attack -> rulegen -> validate lại -> report.

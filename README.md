@@ -59,6 +59,15 @@ Chạy lại attack sau khi áp luật (20 xe):
 Giới hạn: luật sinh ra chỉ phủ 3/12 lỗ hổng, vì hiện mới có 2 attack. Đổi token cũng chưa đủ, còn phải
 làm mờ vị trí quanh nhà/công ty (*lộ trình giả lập là đường thẳng nên con số này lạc quan cho kẻ tấn công).
 
+### Báo cáo pentest
+
+```bash
+python -m agent.report data/manifest.csv   # -> docs/pentest_report.md
+```
+
+Báo cáo mẫu: [docs/pentest_report.md](docs/pentest_report.md). Số liệu lấy thẳng từ kết quả attack và luật,
+không qua LLM; không in VIN, SĐT, token hay tọa độ. Kết quả cũ không khớp manifest thì bị từ chối.
+
 ## Cấu trúc
 
 ```
@@ -72,6 +81,7 @@ agent/
   attacks/reident_gps.py   # tìm nhà/công ty từ GPS đầu-cuối chuyến
   attacks/vin_probe.py     # dò VIN/SĐT thô, bẻ token không salt
   rulegen.py               # finding -> luật đã kiểm chứng, đo phần còn lộ
+  report.py                # gộp kết quả thành báo cáo pentest
 rules/generated_rules.json # luật do rulegen sinh ra
 tests/
 ```
@@ -90,5 +100,5 @@ tests/
 
 ## Roadmap
 - ~~Tuần 2: agent recon (LLM nhận diện cột nhạy cảm) + 2 kịch bản tấn công (GPS re-identification, VIN probe)~~
-- Tuần 3: ~~agent sinh luật từ finding (Pandera)~~, báo cáo pentest, GX Data Docs
+- Tuần 3: ~~agent sinh luật từ finding (Pandera), báo cáo pentest~~, GX Data Docs
 - Sau MVP: k-anonymity, dữ liệu nuScenes/Waymo, CI, đối chiếu luật bảo vệ dữ liệu cá nhân VN
